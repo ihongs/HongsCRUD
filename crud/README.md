@@ -164,7 +164,7 @@ mongoose 选项到 JSON Schema 的映射：
 { affected: 1, validIds: ['66b...a01'] }
 ```
 
-- `force: true` 时，不存在的 id 静默跳过；缺省则抛异常。
+- `loose: true` 时，不存在的 id 静默跳过（针对多个 id，能操作多少算多少）；缺省则抛异常。
 - `find` 可选，附加查询条件（做租户/归属隔离）。
 
 ### 2.3 delete
@@ -177,7 +177,7 @@ mongoose 选项到 JSON Schema 的映射：
 { affected: 1, validIds: ['66b...a01'] }
 ```
 
-- `force: true` 时，不存在的 id 静默跳过；缺省则抛异常。
+- `loose: true` 时，不存在的 id 静默跳过（针对多个 id，能操作多少算多少）；缺省则抛异常。
 - `find` 可选，附加查询条件（做租户/归属隔离）。
 
 ### 2.4 search

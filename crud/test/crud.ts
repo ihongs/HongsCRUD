@@ -374,27 +374,27 @@ async function main(): Promise<void> {
     assertOk('update 非法 status 抛错（doc.save validator）', /status|enum/i.test(e?.message || ''));
   }
 
-  // update 不存在 id 且不传 force（默认 falsy）→ 抛 UNOPERABLE
+  // update 不存在 id 且不传 loose（默认 falsy）→ 抛 UNOPERABLE
   try {
     await callUpdate({ id: '507f1f77bcf86cd799439011', data: { age: 99 } });
-    assertOk('update 不存在 id (不传 force) 抛 UNOPERABLE', false);
+    assertOk('update 不存在 id (不传 loose) 抛 UNOPERABLE', false);
   } catch (e: any) {
-    assertOk('update 不存在 id (不传 force) 抛 UNOPERABLE',
+    assertOk('update 不存在 id (不传 loose) 抛 UNOPERABLE',
       e instanceof CrudError && e.code === CrudErrno.ALTER_REJECTED);
   }
 
-  // update 不存在 id 且 force=false → 抛 UNOPERABLE
+  // update 不存在 id 且 loose=false → 抛 UNOPERABLE
   try {
-    await callUpdate({ id: '507f1f77bcf86cd799439011', data: { age: 99 }, force: false });
-    assertOk('update 不存在 id (force=false) 抛 UNOPERABLE', false);
+    await callUpdate({ id: '507f1f77bcf86cd799439011', data: { age: 99 }, loose: false });
+    assertOk('update 不存在 id (loose=false) 抛 UNOPERABLE', false);
   } catch (e: any) {
-    assertOk('update 不存在 id (force=false) 抛 UNOPERABLE',
+    assertOk('update 不存在 id (loose=false) 抛 UNOPERABLE',
       e instanceof CrudError && e.code === CrudErrno.ALTER_REJECTED);
   }
 
-  // update 不存在 id 但 force=true → 不抛错，count = 0
-  const uForce = await callUpdate({ id: '507f1f77bcf86cd799439011', data: { age: 99 }, force: true });
-  assert('update 不存在 id (force=true) affected = 0', uForce.affected, 0);
+  // update 不存在 id 但 loose=true → 不抛错，count = 0
+  const uLoose = await callUpdate({ id: '507f1f77bcf86cd799439011', data: { age: 99 }, loose: true });
+  assert('update 不存在 id (loose=true) affected = 0', uLoose.affected, 0);
 
   // ---------- 5) delete ----------
   console.log('\n--- 5) delete()（软删除） ---');
@@ -419,18 +419,18 @@ async function main(): Promise<void> {
   const afterMulti = await callSearch({});
   assert('全部软删后 list = 0', afterMulti.list.length, 0);
 
-  // delete 不存在 id 且 force=false → 抛 UNOPERABLE
+  // delete 不存在 id 且 loose=false → 抛 UNOPERABLE
   try {
-    await callDelete({ id: '507f1f77bcf86cd799439011', force: false });
-    assertOk('delete 不存在 id (force=false) 抛 UNOPERABLE', false);
+    await callDelete({ id: '507f1f77bcf86cd799439011', loose: false });
+    assertOk('delete 不存在 id (loose=false) 抛 UNOPERABLE', false);
   } catch (e: any) {
-    assertOk('delete 不存在 id (force=false) 抛 UNOPERABLE',
+    assertOk('delete 不存在 id (loose=false) 抛 UNOPERABLE',
       e instanceof CrudError && e.code === CrudErrno.ALTER_REJECTED);
   }
 
-  // delete 不存在 id 但 force=true → 不抛错
-  const dForce = await callDelete({ id: '507f1f77bcf86cd799439011', force: true });
-  assert('delete 不存在 id (force=true) affected = 0', dForce.affected, 0);
+  // delete 不存在 id 但 loose=true → 不抛错
+  const dLoose = await callDelete({ id: '507f1f77bcf86cd799439011', loose: true });
+  assert('delete 不存在 id (loose=true) affected = 0', dLoose.affected, 0);
 
   // ---------- 6) 软删除 + find 联动 ----------
   console.log('\n--- 6) 软删除与 find 联动 ---');

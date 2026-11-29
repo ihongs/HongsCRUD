@@ -24,7 +24,7 @@ export interface UpdateParams {
   id: string | string[];
   data : Record<string, any>;
   find?: FindSpec;
-  force?: boolean;
+  loose?: boolean;
   [key: string]: any;
 }
 
@@ -38,7 +38,7 @@ export interface DeleteParams {
   id: string | string[];
   data?: Record<string, any>;
   find?: FindSpec;
-  force?: boolean;
+  loose?: boolean;
   [key: string]: any;
 }
 

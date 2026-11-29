@@ -308,7 +308,7 @@ export class Cradle implements Crud {
    * 检查可操作的文档
    * action 可选 update,delete
    */
-  chkIds(ids: string[], find?: Record<string, any>, force?: boolean, action: string = 'update'): Promise<string[]> {
+  chkIds(ids: string[], find?: Record<string, any>, loose?: boolean, action: string = 'update'): Promise<string[]> {
     const Model = this.getModel();
     const cond = mixFinds(ids, undefined, find);
     return Model.find(cond).select('_id').lean().exec()
@@ -325,7 +325,7 @@ export class Cradle implements Crud {
           }
         }
 
-        if (unoperable.length && !force) {
+        if (unoperable.length && !loose) {
           throw new CrudError(
             `Cannot ${action}, ids not found or not permitted: ${unoperable.join(', ')}`,
             CrudErrno.ALTER_REJECTED,
@@ -345,11 +345,11 @@ export class Cradle implements Crud {
   }
 
   update(params: UpdateParams, _ctx: Context): UpdateResult {
-    const { id, find, data, force } = params;
+    const { id, find, data, loose } = params;
     const ids = Array.isArray(id) ? id : [id];
 
     // 一次性查出所有 id + find 条件下存在的 _id，避免 N 次查询
-    return this.chkIds(ids, find, force, 'update').then(operable => {
+    return this.chkIds(ids, find, loose, 'update').then(operable => {
         if (!operable.length) return { affected: 0, validIds: [] };
 
         return (this.setAll(operable, data) as unknown as Promise<number>)
@@ -358,11 +358,11 @@ export class Cradle implements Crud {
   }
 
   delete(params: DeleteParams, _ctx: Context): DeleteResult {
-    const { id, data, find, force } = params;
+    const { id, data, find, loose } = params;
     const ids = Array.isArray(id) ? id : [id];
 
     // 一次性查出所有 id + find 条件下存在的 _id，避免 N 次查询
-    return this.chkIds(ids, find, force, 'delete').then(operable => {
+    return this.chkIds(ids, find, loose, 'delete').then(operable => {
         if (!operable.length) return { affected: 0, validIds: [] };
 
         return (this.delAll(operable, data) as unknown as Promise<number>)
