@@ -82,6 +82,5 @@ export interface EsLeaf {
 export interface EsCond {
   clause   : Record<string, any>;
   chain?   : string[];
-  score?   : boolean;  // 参与 'score' 模式（文本相关度）
-  scoreAll?: boolean;  // 参与 'score-all' 模式（文本 + 正条件）
+  score?   : 1 | 2;    // 打分等级：1 = 搜索条件，2 = 正条件；'search' 模式取 1，'filter' 模式取 1 与 2；缺省不参与
 }

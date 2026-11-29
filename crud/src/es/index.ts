@@ -34,7 +34,7 @@ export function getEsClient(): Client | undefined {
 /** terms 聚合 size 上限约定值（ES search.max_buckets 默认），tops 为 0（不限）时取它，见 4 节 */
 const TERMS_MAX = 65536;
 
-/** 打分模式：0 不打分 / 1 文本相关度 / 2 尽可能多条件参与打分（见 mods） */
+/** 打分模式：0 不打分 / 1 仅搜索条件打分（score: 'search'，原 score）/ 2 搜索条件与正向条件均参与打分（score: 'filter'，原 score-all） */
 type ScoreMode = 0 | 1 | 2;
 
 export class Chaser extends Cradle {
@@ -236,7 +236,7 @@ export class Chaser extends Cradle {
   /**
    * 把合并后的查询条件翻译为 ES query DSL（对照表见 2.1），供 search / statis 共用
    * cond 为 mixFinds 的产物（id -> _id，wd -> $text，find 原样）；
-   * mode 为 0 时全部进 filter；1 / 2 时按子句上的 score / scoreAll 标记拆入 must
+   * mode 为 0 时全部进 filter；1 / 2 时按子句上的 score 等级拆入 must
    */
   getQuery(cond: FindSpec, mode: ScoreMode = 0): Record<string, any> {
     if (!Object.keys(cond).length) return { match_all: {} };
@@ -248,7 +248,7 @@ export class Chaser extends Cradle {
 
   /**
    * 条件合成完整查询：
-   * mode：0 全部进 filter；1 认 score 进 must；2 认 score 或 scoreAll 进 must；
+   * mode：0 全部进 filter；1 取 score 为 1 的搜索条件进 must；2 取 score 为 1 与 2 的搜索、正向条件进 must；
    * 同一 nested path 整组归类（组内任一命中则整组进 must）；其余进 filter。
    */
   protected wrapQuery(conds: EsCond[], mode: ScoreMode): Record<string, any> {
@@ -257,7 +257,7 @@ export class Chaser extends Cradle {
       return filter.length ? { bool: { filter } } : { match_all: {} };
     }
 
-    const picked = (c: EsCond): boolean => mode === 2 ? !!c.scoreAll : !!c.score;
+    const picked = (c: EsCond): boolean => !!c.score && mode >= c.score;
 
     const scoredChains = new Set<string>();
     for (const c of conds) {
@@ -306,16 +306,16 @@ export class Chaser extends Cradle {
               { operator: key },
             );
           }
-          const parts    = val.map (b => this.collectOne(b, mode));
-          const score    = parts.some(cs => cs.some(c => c.score));
-          const scoreAll = parts.some(cs => cs.some(c => c.scoreAll));
+          const parts = val.map (b => this.collectOne(b, mode));
+          // 取各分支最小等级（1 优先于 2）：任一分支是搜索条件，'search' 模式下整组即参与
+          const levels = parts.flat().map(c => c.score ?? 0);
+          const score = levels.includes(1) ? 1 : levels.includes(2) ? 2 : 0;
           conds.push({
             clause: { bool: {
               should: parts.map(cs => this.wrapQuery(cs, mode)),
               minimum_should_match: 1,
             } },
-            ...(score    ? { score    : true } : {}),
-            ...(scoreAll ? { scoreAll : true } : {}),
+            ...(score ? { score: score as 1 | 2 } : {}),
           });
           continue;
         }
@@ -397,12 +397,8 @@ export class Chaser extends Cradle {
     }
 
     const chain = this.nestedChain(field);
-    const push  = (clause: Record<string, any>, score = false, scoreAll = false): void => {
-      conds.push({
-        clause, chain,
-        ...(score    ? { score    : true } : {}),
-        ...(scoreAll ? { scoreAll : true } : {}),
-      });
+    const push  = (clause: Record<string, any>, score?: 1 | 2): void => {
+      conds.push({ clause, chain, ...(score ? { score } : {}) });
     };
 
     // null 与缺失在 ES 里同义（exists 均为假），must_not + exists
@@ -412,7 +408,7 @@ export class Chaser extends Cradle {
     }
 
     if (typeof value !== 'object' || value instanceof Date || isBsonScalar(value)) {
-      push({ term: { [termName(leaf)]: isBsonScalar(value) ? String(value) : value } }, false, true);
+      push({ term: { [termName(leaf)]: isBsonScalar(value) ? String(value) : value } }, 2);
       return;
     }
 
@@ -429,7 +425,7 @@ export class Chaser extends Cradle {
         case '$eq':
           // mongo 语义：$eq null 即「字段无值」
           if (ov === null || ov === undefined) push({ bool: { must_not: [{ exists: { field } }] } });
-          else push({ term: { [termName(leaf)]: ov } }, false, true);
+          else push({ term: { [termName(leaf)]: ov } }, 2);
           break;
         case '$ne':
           // mongo 语义：$ne null 即「字段有值」
@@ -445,7 +441,7 @@ export class Chaser extends Cradle {
               { field, operator: op },
             );
           }
-          push({ terms: { [termName(leaf)]: ov } }, false, true);
+          push({ terms: { [termName(leaf)]: ov } }, 2);
           break;
         }
         case '$nin': {
@@ -493,7 +489,7 @@ export class Chaser extends Cradle {
           }
           const match = { query: ov, operator: logic === 'all' ? 'and' : 'or' } as any;
           if (boost !== undefined) match.boost = boost;
-          push({ match: { [textName(leaf)]: match } }, true, true);
+          push({ match: { [textName(leaf)]: match } }, 1);
           break;
         }
         case '$searchBoost':
@@ -516,8 +512,8 @@ export class Chaser extends Cradle {
    * （_id 是 ES 元数据，不在 mapping 的 _leaves 里，走不了 fieldConds）
    */
   protected idConds(conds: EsCond[], value: any): void {
-    const push = (clause: Record<string, any>, scoreAll = false): void => {
-      conds.push({ clause, ...(scoreAll ? { scoreAll: true } : {}) });
+    const push = (clause: Record<string, any>, score?: 1 | 2): void => {
+      conds.push({ clause, ...(score ? { score } : {}) });
     };
     const ids  = (vals: any[]): Record<string, any> => ({
       ids: { values: vals.filter(v => v !== null && v !== undefined).map(String) },
@@ -545,7 +541,7 @@ export class Chaser extends Cradle {
     }
 
     if (typeof value !== 'object' || value instanceof Date || isBsonScalar(value)) {
-      push(ids([value]), true);   // ObjectId / 字符串 / 数字等直接当等值；日期将错就错，与 fieldConds 一致
+      push(ids([value]), 2);   // ObjectId / 字符串 / 数字等直接当等值；日期将错就错，与 fieldConds 一致
       return;
     }
 
@@ -553,7 +549,7 @@ export class Chaser extends Cradle {
       switch (op) {
         case '$eq':
           if (ov === null || ov === undefined) push({ match_none: {} });
-          else push(ids([ov]), true);
+          else push(ids([ov]), 2);
           break;
         case '$ne':
           if (ov === null || ov === undefined) push({ match_all : {} });
@@ -567,7 +563,7 @@ export class Chaser extends Cradle {
               { field: '_id', operator: op },
             );
           }
-          push(ids(ov), true);
+          push(ids(ov), 2);
           break;
         case '$nin':
           if (!Array.isArray(ov)) {
@@ -605,7 +601,7 @@ export class Chaser extends Cradle {
         { operator: '$text' },
       );
     }
-    conds.push({ clause: { match: { [this._esOpts.esFullText]: text.trim() } }, score: true, scoreAll: true });
+    conds.push({ clause: { match: { [this._esOpts.esFullText]: text.trim() } }, score: 1 });
   }
 
   /* ---------- 排序与取回 ---------- */
@@ -683,9 +679,9 @@ export class Chaser extends Cradle {
   /**
    * 检索入口：条件 / 排序 / 分页 / 计数一概由 ES 完成，_source: false 只取 _id 与 _score，
    * 命中 id 一律回 mongo 取完整文档并按 ES 顺序重排（见 2.2），cols 交 mongo 投影；
-   * mods 含 'score'（文本相关度）或 'score-all'（尽可能多条件）时启用打分：打分子句进 must，
+   * score 为 'search'（仅搜索条件打分）或 'filter'（搜索条件与正向条件均参与打分）时启用打分：打分子句进 must，
    * 默认按 _score 倒序，传了 sort 则 _score 为第一排序键，结果回填 _score；
-   * 不含相关 mods 时全部条件进 filter、不计分；
+   * 不传 score 时全部条件进 filter、不计分；
    * 只有 id 没有 wd / find 时是纯取详情，无过滤无打分，分流 rawSearch 直查 mongo
    */
   async search(params: SearchParams, ctx: Context): Promise<SearchResult> {
@@ -698,9 +694,8 @@ export class Chaser extends Cradle {
 
     await this.makeIndex();
 
-    const mods  = Array.isArray(params.mods) ? params.mods : [];
-    const scoreMode : ScoreMode = mods.includes('score-all') ? 2
-                                : mods.includes('score')     ? 1
+    const scoreMode : ScoreMode = params.score === 'search' ? 1
+                                : params.score === 'filter' ? 2
                                 :   0;
     const scoreOpen = scoreMode !== 0;
     const query = this.getQuery(mixFinds(id, wd, find), scoreMode);
@@ -743,25 +738,25 @@ export class Chaser extends Cradle {
     } else if (sort) {
       body.sort = this.getSort(sort, params);
     }
-    // list-more 无需总数；totalHits 未传时走 ES 默认估算，true / 数字原样透传（见 3 节表格）
-    if (mode === 'list-more') {
+    // 需要 total 的模式强制精确计数
+    if (mode === 'list-total' || mode === 'only-total') {
+      body.track_total_hits = true ;
+    } else {
       body.track_total_hits = false;
-    } else if (params.totalHits !== undefined) {
-      body.track_total_hits = params.totalHits;
     }
 
     const res  = (await this.getClient().search({ index: this.getIndex(), ...body } as any)) as any;
     const tot  = res.hits?.total;  // { value, relation }
     const hits = res.hits?.hits ?? [];
 
-    // 回表只影响文档内容，only-total 无 list 不回表，见 3 节
+    // 回表只影响文档内容，only-total 无 list 不回表
     if (mode === 'only-total') {
-      return { total: tot?.value ?? 0, totalRel: tot?.relation };
+      return { total: tot?.value ?? 0 };
     }
 
     if (mode === 'list-total') {
       const list = await this.getDocs(hits, cols, scoreOpen);
-      const result: any = { list, total: tot?.value ?? 0, totalRel: tot?.relation };
+      const result: any = { list, total: tot?.value ?? 0 };
       // 先正常 search，最后调函数补充 refs
       const refsData = await fillSearchRefs(this.getRefPaths(), list, refs, ctx);
       if (refsData) result.refs = refsData;

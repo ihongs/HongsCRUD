@@ -426,8 +426,7 @@ export function getEsClient(): Client | undefined;
         "sort" : { "createdAt": -1 },        // 可选，排序；不传且有 wd 时按 _score 降序
         "start": 0,                          // 可选，from
         "limit": 20,                         // 可选，size；缺省 limitDef，超 limitMax 抛异常
-        "mode" : "",                         // 可选，only-items,only-total,has-more
-        "totalHits": 10000                   // 可选，true 或数字，对应 track_total_hits
+        "mode" : ""                          // 可选，list-total / only-total / list-more
     }
 }
 ```
@@ -439,8 +438,7 @@ export function getEsClient(): Client | undefined;
     "items": [
         { "_id": "66b...a01", "username": "alice", "status": "active", "_score": 3.2 }
     ],
-    "total": 32,
-    "totalRel": "eq"
+    "total": 32
 }
 ```
 
@@ -448,21 +446,13 @@ export function getEsClient(): Client | undefined;
 
 - `limitDef`（默认 1）、`limitMax`（默认 1000）沿用 `Cradle.search` 的既有语义与报错。
 - `start + limit` 超过 ES `max_result_window`（默认 10000）时抛 `CrudErrno.PARAMS_INVALID`，附 `{ start, limit, window }`；深翻页留待后续（`search_after`）。
-- `mode` 模式继续沿用既有语义。
-- `totalHits`（仅对 `mode` 非 `'has-more'` 生效）：
-
-| 值 | 含义 | 开销 |
-|---|---|---|
-| 未传 | 估算 | ES 默认方式 |
-| `true` | 精确总数 | ES `total_hits: true` |
-| 数字 `n` | 数到 `n` 即可提前终止 | ES `total_hits: n` 时显著更快 |
-
-- `totalRel` 是 ES `hits.total.relation` 的原样透出：
-  - `'eq'`：为精确值；
-  - `'gte'`：命中数超过 `totalHits` 的上限，`total` 等于该上限，真实总数「至少这么多」。
-  - `mode: 'has-more'` 的 `more: true | false` 表示有无更多，不带 `totalRel`。
-- 调用方按 `totalRel` 决定展示：`'gte'` 时显示「10000+」之类，不可用于精确分页总页数。
-- `totalHits` / `totalRel` / `_score` 均依托 `SearchParams` / `SearchResult` 既有的索引签名，`types.ts` 无需改动。
+- `mode` 模式继续沿用既有语义：
+  - `list-total`：返回 `list` + 精确 `total`（ES `track_total_hits: true`）；
+  - `only-total`：只返回精确 `total`，不回表；
+  - `list-more`：返回 `list` + `more`，不计算总数（`track_total_hits: false`）；
+  - 缺省：仅返回 `list`。
+- 不再返回 `totalRel`。
+- `_score` 依托 `SearchResult` 既有的索引签名，`types.ts` 无需改动。
 
 - `cols` 完全交由 mongo 处理（`Cradle` 的既有投影逻辑），ES 侧一律 `_source: false`。
 - `sort` 中 text 字段自动改用 `.keyword` 子字段；字段不可排序（如 `text` 无 `keyword`）时抛 `PARAMS_INVALID`；nested 路径下的字段自动补 `nested: { path }` 与 `mode`（升 `min` / 降 `max`）。

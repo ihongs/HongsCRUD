@@ -51,7 +51,6 @@ export interface DeleteResult {
 export interface SearchParams {
   id?: string | string[];
   wd?: string;
-  mods?: string[];
   mode?: FindMode;
   find?: FindSpec;
   sort?: SortSpec;
