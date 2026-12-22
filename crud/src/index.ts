@@ -1316,7 +1316,7 @@ function firstOf(v: any): any {
  * 微调 Schema:
  * 1. softDelete: true 简写规范化为 { isDeleted: 'isDeleted', deletedAt: 'deletedAt', deleted: true, default: false }。
  * 2. 补充伪删除标记、伪删除时间字段（已自定义则跳过）。
- * 3. msAutoIndex: true 时（使用 MS 检索且未自行建索引），自动为全文字段建立 text 索引（default_language: 'none'）。
+ * 3. chaser.autoIndex: true 时（使用 MS 检索且未自行建索引），自动为全文字段建立 text 索引（default_language: 'none'）。
  */
 mongoose.plugin(function(schema: Schema): void {
   /*
@@ -1351,9 +1351,9 @@ mongoose.plugin(function(schema: Schema): void {
     schema.add({ [sdObj.deletedAt || 'deletedAt']: { type: Date   , writable: false, select: false, default: null } });
   }
 
-  // ms 检索：仅 msAutoIndex: true 时自动给全文字段建 text 索引；自定义索引则不开启，由使用方自行创建
-  if ((schema as any).get('msAutoIndex') === true) {
-    const msFullText = (schema as any).get('msFullText') as string | undefined;
-    schema.index({ [msFullText || '_text']: 'text' } as any, { default_language: 'none' } as any);
+  // ms 检索：仅 chaser.autoIndex: true 时自动给全文字段建 text 索引；自定义索引则不开启，由使用方自行创建
+  const chaser = (schema as any).get('chaser') as { autoIndex?: boolean; fullText?: string } | undefined;
+  if (chaser?.autoIndex === true) {
+    schema.index({ [chaser.fullText || '_text']: 'text' } as any, { default_language: 'none' } as any);
   }
 });

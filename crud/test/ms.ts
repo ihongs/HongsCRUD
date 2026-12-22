@@ -18,7 +18,7 @@ const schema = new mongoose.Schema({
   phone   : { type: String, textable: true },
   secret  : { type: String, textable: true, select: false },
   status  : { type: String, countable: true },
-}, { collection: COLL_NAME, msAutoIndex: true } as any);
+}, { collection: COLL_NAME, chaser: { autoIndex: true } } as any);
 
 const chaser = new Chaser(schema as any);
 const Model  = chaser.getModel();

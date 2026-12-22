@@ -33,7 +33,7 @@ const schemaF = new mongoose.Schema({
   age   : { type: Number, countable: true },
   tags  : { type: [String] },                                          // 标量数组
   extras: { type: [new mongoose.Schema({ k: String, v: Number })] },   // 扁平数组子文档（默认扁平模式）
-}, { collection: 'testChaserF', esIndex: 'hongs-test-chaser-f' } as any);
+}, { collection: 'testChaserF', chaser: { index: 'hongs-test-chaser-f' } } as any);
 
 const schemaN = new mongoose.Schema({
   name  : { type: String, textable: true },
@@ -42,26 +42,26 @@ const schemaN = new mongoose.Schema({
     tag: { type: String, enum: ['x', 'y'], countable: true },
     qty : { type: Number },
   })], nested: true },                                                 // nested 数组子文档（保留元素关联）
-}, { collection: 'testChaserN', esIndex: 'hongs-test-chaser-n' } as any);
+}, { collection: 'testChaserN', chaser: { index: 'hongs-test-chaser-n' } } as any);
 
 const schemaS = new mongoose.Schema({
   name  : { type: String },
   status: { type: String, enum: ['on', 'off'], countable: true },
-}, { collection: 'testChaserS', esIndex: 'hongs-test-chaser-s', softDelete: true } as any);
+}, { collection: 'testChaserS', chaser: { index: 'hongs-test-chaser-s' }, softDelete: true } as any);
 
 const schemaZ = new mongoose.Schema({
   name  : { type: String },
   status: { type: String, enum: ['on', 'off'], countable: true },
-}, { collection: 'testChaserZ', esIndex: 'hongs-test-chaser-z', esAutoSync: false, softDelete: true } as any);
+}, { collection: 'testChaserZ', chaser: { index: 'hongs-test-chaser-z', autoSync: false }, softDelete: true } as any);
 
-// 任务 13：syncable / textable / select:false / 字段级 analyzer / nested 内文本，Schema 级 esAnalyzer
+// 任务 13：syncable / textable / select:false / 字段级 analyzer / nested 内文本，Schema 级 chaser.analyzer
 const schemaP = new mongoose.Schema({
   name  : { type: String, textable: true },                       // 入全文，主 keyword + .text 子字段
   note  : { type: String },                                       // 默认非 textable：入索引可 find，不并入全文
   secret: { type: String, syncable: false },                      // 不入索引，find / sort / $text 均不可用
   hidden: { type: String, textable: true, select: false },        // 入索引入全文，默认不随文档返回
   status: { type: String, enum: ['draft', 'published'], countable: true },
-  body  : { type: String, textable: true, analyzer: 'whitespace' },   // 字段级分词器，覆盖 esAnalyzer
+  body  : { type: String, textable: true, analyzer: 'whitespace' },   // 字段级分词器，覆盖 chaser.analyzer
   essay : { type: String, textable: true, termsize: 0 },          // 无 keyword 视角，主字段纯 text，只搜不精确匹配
   story : { type: String, textable: true, termsize: -1 },         // keyword 不限长，超长串也能精确匹配
   memo  : { type: String, textable: true, termsize: 100 },        // 自定义截断阈值
@@ -69,26 +69,26 @@ const schemaP = new mongoose.Schema({
     title: { type: String, textable: true },                      // nested 内 text 入全文
     qty  : { type: Number },
   })], nested: true },
-}, { collection: 'testChaserP', esIndex: 'hongs-test-chaser-p', esAnalyzer: 'simple' } as any);
+}, { collection: 'testChaserP', chaser: { index: 'hongs-test-chaser-p', analyzer: 'simple' } } as any);
 // simple / whitespace 均为 ES 内建分词器，无需安装插件
 
 // 任务 13：getFullText 覆盖组（status 为码值，默认不参与全文）
 const schemaL = new mongoose.Schema({
   name  : { type: String, textable: true },
   status: { type: String, enum: ['draft', 'published'] },
-}, { collection: 'testChaserL', esIndex: 'hongs-test-chaser-l' } as any);
+}, { collection: 'testChaserL', chaser: { index: 'hongs-test-chaser-l' } } as any);
 
 // 任务 13：pushMapping 增量组（构造后 schema.add 加字段）
 const schemaM = new mongoose.Schema({
   name: { type: String },
   age : { type: Number },
-}, { collection: 'testChaserM', esIndex: 'hongs-test-chaser-m' } as any);
+}, { collection: 'testChaserM', chaser: { index: 'hongs-test-chaser-m' } } as any);
 
 // 任务 14：增量水位组（updatedAt 由 timestamps 维护）
 const schemaT = new mongoose.Schema({
   name  : { type: String },
   status: { type: String, enum: ['on', 'off'], countable: true },
-}, { collection: 'testChaserT', esIndex: 'hongs-test-chaser-t', timestamps: true } as any);
+}, { collection: 'testChaserT', chaser: { index: 'hongs-test-chaser-t' }, timestamps: true } as any);
 
 const MF = mongoose.model('TestChaserF', schemaF);
 const MN = mongoose.model('TestChaserN', schemaN);
@@ -314,8 +314,8 @@ async function main(): Promise<void> {
   const p1Doc = await MS.findById(String(p1._id)).select('+isDeleted');
   assert('mongo 伪删标记为真', (p1Doc as any)?.isDeleted, true);
 
-  /* ---------- 7) esAutoSync: false：写入不自动同步，由 syncFind 补齐 ---------- */
-  console.log('\n--- 7) esAutoSync: false -> syncFind() 补齐（含伪删记录清掉）---');
+  /* ---------- 7) chaser.autoSync: false：写入不自动同步，由 syncFind 补齐 ---------- */
+  console.log('\n--- 7) chaser.autoSync: false -> syncFind() 补齐（含伪删记录清掉）---');
   await MZ.deleteMany({});
   await cz.initIndex();
 
@@ -358,11 +358,11 @@ async function main(): Promise<void> {
   await cp.initIndex();
 
   const mapP = cp.getMapping().properties as Record<string, any>;
-  assert('mapping：String 主类型 keyword，textable 附 .text 子字段并落 esAnalyzer', mapP.name,
+  assert('mapping：String 主类型 keyword，textable 附 .text 子字段并落 chaser.analyzer', mapP.name,
     { type: 'keyword', ignore_above: 256, fields: { text: { type: 'text', analyzer: 'simple' } } });
-  assert('mapping：字段级 analyzer 覆盖 esAnalyzer（.text 子字段上）', mapP.body.fields.text.analyzer, 'whitespace');
+  assert('mapping：字段级 analyzer 覆盖 chaser.analyzer（.text 子字段上）', mapP.body.fields.text.analyzer, 'whitespace');
   assert('mapping：非 textable 的 String 为纯 keyword', mapP.note, { type: 'keyword', ignore_above: 256 });
-  assert('mapping：合并字段取 esAnalyzer', mapP.fullText, { type: 'text', analyzer: 'simple' });
+  assert('mapping：合并字段取 chaser.analyzer', mapP.fullText, { type: 'text', analyzer: 'simple' });
   assert('mapping：同步戳为 date', mapP.syncTime, { type: 'date' });
   assert('mapping：syncable:false 字段不出现', 'secret' in mapP, false);
   assert('mapping：select:false 字段照常入索引', mapP.hidden.type, 'keyword');
@@ -568,7 +568,7 @@ async function main(): Promise<void> {
     status   : { type: String },
     embedding: { type: [Number], vector: { dims: 3, similarity: 'cosine' } },
     image    : { type: [Number], vector: { dims: 3, similarity: 'cosine' } },
-  }, { collection: 'testChaserV', esIndex: 'hongs-test-chaser-v' } as any);
+  }, { collection: 'testChaserV', chaser: { index: 'hongs-test-chaser-v' } } as any);
   const MV = mongoose.model('TestChaserV', schemaV);
   const cv = new Chaser(schemaV, MV, es);
   await MV.deleteMany({ });

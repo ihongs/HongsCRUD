@@ -2,29 +2,31 @@
 // 不依赖外部搜索引擎，把分词结果落到集合内的全文字段（默认 _text），查询时用相同分词器处理顶层 $text。
 
 import type { Schema, Model } from 'mongoose';
-import type { MsSegmenter, MsSchemaOpts, MsOpts } from './types';
+import type { MsSegmenter, ChaserOpts, MsOpts } from './types';
 import type { FindSpec, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
 import { Cradle, CrudError, CrudErrno } from '../index';
 
 export * from './types';
 
 export class Chaser extends Cradle {
-  private readonly _msOpts: MsOpts;
+  private readonly _opts: MsOpts;
   private readonly _textable: Set<string>;
   private readonly _textableUnselected: Set<string>;
 
   /**
    * 构造期只做 Schema 推导与配置校验，不触达数据库。
-   * - msSegmenter 可选，默认 intlSegmenter；text 索引由 msAutoIndex: true 触发全局 mongoose 插件建立，自行建索引则不开启
+   * - chaser.segmenter 可选，默认 intlSegmenter；text 索引由 chaser.autoIndex: true 触发全局 mongoose 插件建立，自行建索引则不开启
    * - 收集 textable: true 的 String 字段
    * - 自动补搜索字段（不存在时）
    * - 自动补打分字段（不存在时）
    */
   constructor(schema: Schema, model?: Model<any>) {
-    const sopts = (((schema as any).options || {}) as MsSchemaOpts);
-    const segmenter = sopts.msSegmenter || intlSegmenter;
-    const fullText = sopts.msFullText || '_text' ;
-    const scoreKey = sopts.msScoreKey || '_score';
+    const sopts = (schema as any).options || {};
+    const copts: ChaserOpts = sopts.chaser || {};
+    const segmenter = copts.segmenter  || intlSegmenter;
+    const autoIndex = copts.autoIndex === true;
+    const fullText  = copts.fullText  || '_text' ;
+    const scoreKey  = copts.scoreKey  || '_score';
 
     const field = schema.path(fullText) as any;
     if (field && field.instance !== 'String') {
@@ -53,7 +55,7 @@ export class Chaser extends Cradle {
 
     super(schema, model);
 
-    this._msOpts = { segmenter, fullText, scoreKey };
+    this._opts = { segmenter, autoIndex, fullText, scoreKey };
     this._textable = collectTextable(schema, '', new Set<string>(), fullText);
     this._textableUnselected = new Set(
       [...this._textable].filter(f => ((schema.path(f) as any)?.options || {}).select === false),
@@ -88,7 +90,7 @@ export class Chaser extends Cradle {
   /** 查询关键词分词，结果以空格拼接后交给 $text */
   protected getFindText(text: string): string {
     if (!text) return '';
-    return this._msOpts.segmenter(text)
+    return this._opts.segmenter(text)
       .map(t => String(t ?? '').trim())
       .filter(Boolean)
       .join(' ');
@@ -98,7 +100,7 @@ export class Chaser extends Cradle {
 
   /** add：先按入参生成 fullText，再交给 Cradle 落库（create / upsert 新增均走这里） */
   add(data: Record<string, any>): [ any, string ] {
-    const payload = { ...(data || {}), [this._msOpts.fullText]: this.getFullText(data) };
+    const payload = { ...(data || {}), [this._opts.fullText]: this.getFullText(data) };
     return super.add(payload);
   }
 
@@ -111,7 +113,7 @@ export class Chaser extends Cradle {
       const src = this._textableUnselected.size ? await this.loadTextDoc(id) : doc;
       await this.getModel().collection.updateOne(
         { _id: doc._id },
-        { $set: { [this._msOpts.fullText]: this.getFullText(src) } },
+        { $set: { [this._opts.fullText]: this.getFullText(src) } },
       );
       return [ doc, count ];
     })() as unknown as [ any, number ];
@@ -167,7 +169,7 @@ export class Chaser extends Cradle {
     }
 
     // 增加匹配度打分排序和字段投影
-    const score = this._msOpts.scoreKey;
+    const score = this._opts.scoreKey;
     const next: SearchParams = { ...params, find: prep.find };
     if (! params.sort) next.sort = { [score]: { $meta: 'textScore' } } as any;
     if (! params.cols) next.cols = { [score]: { $meta: 'textScore' } } as any;

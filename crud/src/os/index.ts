@@ -10,7 +10,7 @@
 
 import type { Schema, Model } from 'mongoose';
 import type { Client } from '@opensearch-project/opensearch';
-import type { SyncOpts, SyncFindOpts, SyncCullOpts, SyncStat, OsOpts, OsLeaf, OsCond, OsFind, SearchSpec } from './types';
+import type { SyncOpts, SyncFindOpts, SyncCullOpts, SyncStat, SearchSpec, ChaserOpts, OsOpts, OsLeaf, OsCond, OsFind } from './types';
 import type { FindSpec, SortSpec, ColsSpec, Find, FindParams, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
 import { Cradle, CrudError, CrudErrno, mixFinds, mixConds, fillSearchRefs, fillStatisRefs } from '../index';
 
@@ -18,16 +18,16 @@ export * from './types';
 
 /* ---------- 全局 OpenSearch 客户端 ---------- */
 
-const OS_CLIENT: { os?: Client } = {};
+const OS_CLIENT: { client?: Client } = {};
 
-/** 注册全局默认 OpenSearch 客户端，构造 Chaser 时可不传 os */
-export function setOsClient(client: Client): void {
-  OS_CLIENT.os = client;
+/** 注册全局默认 OpenSearch 客户端，构造 Chaser 时可不传 client */
+export function setClient(client: Client): void {
+  OS_CLIENT.client = client;
 }
 
 /** 读取全局默认 OpenSearch 客户端 */
-export function getOsClient(): Client | undefined {
-  return OS_CLIENT.os;
+export function getClient(): Client | undefined {
+  return OS_CLIENT.client;
 }
 
 /* ---------- FindChain ---------- */
@@ -93,8 +93,8 @@ const TERMS_MAX = 65536;
 type ScoreMode = 0 | 1 | 2;
 
 export class Chaser extends Cradle {
-  private readonly _os?    : Client;
-  private readonly _osOpts : OsOpts;
+  private readonly _client?: Client;
+  private readonly _opts   : OsOpts;
   private readonly _mapping   : Record<string, any>;
   private readonly _syncable  : Set<string>;
   private readonly _textable  : Set<string>;
@@ -107,20 +107,21 @@ export class Chaser extends Cradle {
 
   /**
    * 构造期只做 Schema 推导与配置校验，不触达 OpenSearch
-   * os 未传时 getClient() 取全局注册的默认客户端
+   * client 未传时 getClient() 取全局注册的默认客户端
    */
-  constructor(schema: Schema, model?: Model<any>, os?: Client) {
+  constructor(schema: Schema, model?: Model<any>, client?: Client) {
     super(schema, model);   // 未传 model 时在此编译，softDelete 等插件注入随后完成
-    this._os = os;
+    this._client = client;
 
     const sopts = (schema as any).options || {};
-    this._osOpts = {
-      osIndex    : sopts.osIndex || schema.options.collection,
-      osFullText : sopts.osFullText  || 'fullText',
-      osSyncTime : sopts.osSyncTime  || 'syncTime',
-      osAnalyzer : sopts.osAnalyzer,
-      osAutoSync : sopts.osAutoSync !== undefined ? sopts.osAutoSync : true,
-      osSyncError: sopts.osSyncError || console.error,
+    const copts: ChaserOpts = sopts.chaser || {};
+    this._opts = {
+      index    : copts.index || schema.options.collection || '',
+      fullText : copts.fullText || 'fullText',
+      syncTime : copts.syncTime || 'syncTime',
+      analyzer : copts.analyzer,
+      autoSync : copts.autoSync !== undefined ? copts.autoSync : true,
+      syncError: copts.syncError || console.error,
     };
 
     // 软删除标记不入索引（视同 syncable: false，见 1.1）
@@ -134,9 +135,9 @@ export class Chaser extends Cradle {
     // 推导 mapping 与字段清单（叶子含子文档点号路径，容器按声明取 nested / object）
     const leaves: OsLeaf[] = [];
     const nestes = new Map<string, boolean>();
-    walkSchema(schema, '', true, { skipRoot, osAnalyzer: this._osOpts.osAnalyzer }, { leaves, nestes });
+    walkSchema(schema, '', true, { skipRoot, analyzer: this._opts.analyzer }, { leaves, nestes });
 
-    this._mapping    = makeMapping(leaves, nestes, this._osOpts);
+    this._mapping    = makeMapping(leaves, nestes, this._opts);
     this._syncable   = new Set(leaves.map(l => l.name));
     this._textable   = new Set(leaves.filter(l => l.textable ).map(l => l.name));
     this._countable  = new Set(leaves.filter(l => l.countable).map(l => l.name));
@@ -161,25 +162,25 @@ export class Chaser extends Cradle {
 
   /** OpenSearch 客户端：构造注入优先，未注入则取全局注册，缺失抛 INTERNEL_ERROR */
   getClient(): Client {
-    if (this._os) return this._os;
-    const os = getOsClient();
-    if (!os) {
+    if (this._client) return this._client;
+    const client = getClient();
+    if (!client) {
       throw new CrudError(
-        'OS client not set. Pass it to new Chaser(schema, model, os) or call setOsClient().',
+        'OS client not set. Pass it to new Chaser(schema, model, client) or call setClient().',
         CrudErrno.INTERNEL_ERROR,
       );
     }
-    return os;
+    return client;
   }
 
-  /** OpenSearch 索引名：osIndex || collection */
+  /** OpenSearch 索引名：chaser.index || collection */
   getIndex(): string {
-    return this._osOpts.osIndex;
+    return this._opts.index;
   }
 
   /* ---------- mapping 与字段清单 ---------- */
 
-  /** 入索引字段 -> OpenSearch mapping，含合并字段与同步戳，根级 dynamic: 'strict' */
+  /** 入索引字段 -> mapping，含合并字段与同步戳，根级 dynamic: 'strict' */
   getMapping(): Record<string, any> {
     return this._mapping;
   }
@@ -218,7 +219,7 @@ export class Chaser extends Cradle {
   }
 
   /**
-   * 拼装全文内容，写入 osFullText 字段
+   * 拼装全文内容，写入 fullText 字段
    * 默认按 getTextable() 逐字段取值，扁平化数组、去空、去重后 join(' ')
    * 子类可覆盖以追加码值标签、关联名称等派生文本
    */
@@ -247,30 +248,30 @@ export class Chaser extends Cradle {
   /** 确认索引：不存在则按 getMapping() 创建，已存在则不动（幂等）；memo 命中后直接放行 */
   async makeIndex(): Promise<void> {
     if (this._indexReady) return;
-    const os    = this.getClient();
-    const index = this.getIndex();
-    const res   = await os.indices.exists({ index });
-    if (!res.body) {
-      await os.indices.create({ index, body: this.getCreateBody() });
+    const client = this.getClient();
+    const index  = this.getIndex();
+    const res    = await client.indices.exists({ index });
+    if (! res.body) {
+      await client.indices.create({ index, body: this.getCreateBody() });
     }
     this._indexReady = true;
   }
 
   /** 重建索引：先删后建（改字段类型 / 分词器后用，有空窗），映射以 getMapping() 为准 */
   async initIndex(): Promise<void> {
-    const os    = this.getClient();
-    const index = this.getIndex();
+    const client = this.getClient();
+    const index  = this.getIndex();
     await this.dropIndex();
-    await os.indices.create({ index, body: this.getCreateBody() });
+    await client.indices.create({ index, body: this.getCreateBody() });
     this._indexReady = true;
   }
 
   /** 删除索引；索引不存在视同成功（幂等），其余失败原样抛出 */
   async dropIndex(): Promise<void> {
-    const os    = this.getClient();
-    const index = this.getIndex();
+    const client = this.getClient();
+    const index  = this.getIndex();
     try {
-      await os.indices.delete({ index });
+      await client.indices.delete({ index });
     } catch (err) {
       const code = (err as any)?.statusCode ?? (err as any)?.meta?.statusCode;
       if (code !== 404) throw err;   // 404 视同已删
@@ -284,17 +285,17 @@ export class Chaser extends Cradle {
    */
   async pushMapping(): Promise<string[]> {
     await this.makeIndex();
-    const os    = this.getClient();
-    const index = this.getIndex();
+    const client = this.getClient();
+    const index  = this.getIndex();
 
-    const found = (await os.indices.getMapping({ index }))?.body?.[index]?.mappings?.properties ?? {};
+    const found = (await client.indices.getMapping({ index }))?.body?.[index]?.mappings?.properties ?? {};
     const have  = found as Record<string, any>;
     const body  : Record<string, any> = {};
     const added : string[] = [];
     diffMapping(this.getMapping().properties, have, body, '', added);
 
     if (Object.keys(body).length) {
-      await os.indices.putMapping({ index, body: { properties: body } });
+      await client.indices.putMapping({ index, body: { properties: body } });
     }
     return added;
   }
@@ -607,9 +608,9 @@ export class Chaser extends Cradle {
   }
 
   /**
-   * mongo 的 _id 条件 -> OpenSearch ids 查询，可把 mongo 查询条件原样复用
+   * mongo 的 _id 条件 -> ids 查询，可把 mongo 查询条件原样复用
    * 支持等值 / $eq / $in / $ne / $nin / $exists，其余操作符抛 PARAMS_INVALID
-   * （_id 是 OpenSearch 元数据，不在 mapping 的 _leaves 里，走不了 fieldConds）
+   * （_id 是元数据，不在 mapping 的 _leaves 里，走不了 fieldConds）
    */
   protected idConds(conds: OsCond[], value: any): void {
     const push = (clause: Record<string, any>, score?: 1 | 2): void => {
@@ -690,7 +691,7 @@ export class Chaser extends Cradle {
 
   /**
    * 翻译顶层 $text：{ $search, $path?, $boost?, $logic? }
-   * 缺省 $path 走 osFullText 合并字段（与 mongo $text 同口径）；显式 $path 走指定 textable 字段的 match / multi_match
+   * 缺省 $path 走 fullText 合并字段（与 mongo $text 同口径）；显式 $path 走指定 textable 字段的 match / multi_match
    */
   private textConds(conds: OsCond[], raw: any): void {
     if (!isPlainObj(raw)) {
@@ -738,7 +739,7 @@ export class Chaser extends Cradle {
 
     if ($path === undefined) {
       conds.push({
-        clause: { match: { [this._osOpts.osFullText]: { query, operator, ...boostPart } } },
+        clause: { match: { [this._opts.fullText]: { query, operator, ...boostPart } } },
         score : 1,
       });
       return;
@@ -931,7 +932,7 @@ export class Chaser extends Cradle {
 
   /**
    * sort -> OpenSearch sort 数组：打 keyword 主视角（即本名，见 termName），nested 字段补 nested 与 mode（升 min / 降 max），见 1.3
-   * params 透传以便按参数动态排序（如坐标最近距离）
+   * params 透传以便按参数动态排序（如按距离排序的相对坐标）
    * protected 供子类接入（见 README 4.4）
    */
   protected getSort(sort: SortSpec, params: SearchParams): Record<string, any>[] {
@@ -1132,8 +1133,8 @@ export class Chaser extends Cradle {
     const chain = this.find({
       ...params,
       find : cond,
-      cols,
       sort : sortSpec,
+      cols ,
       start,
       limit: mode === 'list-more' ? size + 1 : size,   // 多取一条判断 more
     })
@@ -1281,7 +1282,7 @@ export class Chaser extends Cradle {
         specs[f] = { nav, revNested: !!chain.length };
       }
 
-      const res = (await this.getClient().search({
+      const ret = (await this.getClient().search({
         index: this.getIndex(),
         body : {
           query,
@@ -1290,10 +1291,10 @@ export class Chaser extends Cradle {
           aggs,
         },
       } as any)) as any;
-      const data = res?.body ?? res;
+      const res = ret?.body ?? ret;
 
       // 逐字段取桶：值统一 String() 化；nested 取 reverse_nested 的 doc_count（父文档数）
-      const aggsRes = data.aggregations ?? {};
+      const aggsRes = res.aggregations ?? {};
       const hits   : Record<string, any[]> = {};
       for (const f of targets) {
         const { nav, revNested } = specs[f];
@@ -1322,9 +1323,9 @@ export class Chaser extends Cradle {
 
   /* ---------- 文档同步：唯一 OpenSearch 写入出口，不查 mongo（见 5.1 - 5.3） ---------- */
 
-  /** 写入后是否自动同步 OpenSearch（Schema 选项 osAutoSync，默认 true），false 则完全交给定时 syncFind */
+  /** 写入后是否自动同步 OpenSearch（chaser.autoSync，默认 true），false 则完全交给定时 syncFind */
   getAutoSync(): boolean {
-    return this._osOpts.osAutoSync;
+    return this._opts.autoSync;
   }
 
   /** 按 id 从 OpenSearch bulk delete，无视 softDelete（OpenSearch 侧一律物理删除，只留有效文档），见 5.1 */
@@ -1370,29 +1371,29 @@ export class Chaser extends Cradle {
   /** doc -> OpenSearch 文档：按 mapping 树裁剪入索引字段，合并全文检索字段，补充同步同步时间 */
   protected toOsDoc(doc: any): Record<string, any> {
     const src = pickByMapping(this._mapping, doc,
-      new Set([this._osOpts.osFullText, this._osOpts.osSyncTime])) ?? {};
-    src[this._osOpts.osFullText] = this.getFullText(doc);
-    src[this._osOpts.osSyncTime] = new Date();
+      new Set([this._opts.fullText, this._opts.syncTime])) ?? {};
+    src[this._opts.fullText] = this.getFullText(doc);
+    src[this._opts.syncTime] = new Date();
     return src;
   }
 
-  /** 提交 bulk 并逐项结算 SyncStat：失败的计入 errors（截断前 20 条）并按 osSyncError 告警 */
+  /** 提交 bulk 并逐项结算 SyncStat：失败的计入 errors（截断前 20 条）并按 chaser.syncError 告警 */
   private async runBulk(operations: Record<string, any>[], ids: string[], opts?: SyncOpts): Promise<SyncStat> {
     const stat: SyncStat = { total: ids.length, indexed: 0, deleted: 0, failed: 0, errors: [] };
     await this.makeIndex();
-    const res  = (await this.getClient().bulk({
+    const ret  = (await this.getClient().bulk({
       refresh: opts?.refresh ?? false,
       body   : operations,
     } as any)) as any;
-    const data = res?.body ?? res;
+    const res = ret?.body ?? ret;
 
     // items 与 action 一一对应（每个 doc / id 恰一个 action），delete 的 not_found 视同达成
-    (data.items ?? []).forEach((it: any, i: number) => {
+    (res.items ?? []).forEach((it: any, i: number) => {
       const op = it.index ?? it.delete ?? {};
       if (op.error) {
         stat.failed ++;
         if (stat.errors.length < 20) stat.errors.push({ id: ids[i], ...op.error });
-        this._osOpts.osSyncError(op.error, { index: this.getIndex(), id: ids[i] });
+        this._opts.syncError(op.error, { index: this.getIndex(), id: ids[i] });
         return;
       }
       if (it.delete) stat.deleted ++; else stat.indexed ++;
@@ -1456,19 +1457,19 @@ export class Chaser extends Cradle {
       );
     }
     await this.makeIndex();
-    const res  = (await this.getClient().deleteByQuery({
+    const ret  = (await this.getClient().deleteByQuery({
       index : this.getIndex(),
       // delete_by_query 的 refresh 只收 boolean（bulk 才有 'wait_for'），一律归一化
       refresh: !!opts.refresh,
       body   : { query: { bool: { should: [
-        { range: { [this._osOpts.osSyncTime]: { lt: opts.since } } },
-        { bool: { must_not: [{ exists: { field: this._osOpts.osSyncTime } }] } },
+        { range: { [this._opts.syncTime]: { lt: opts.since } } },
+        { bool: { must_not: [{ exists: { field: this._opts.syncTime } }] } },
       ], minimum_should_match: 1 } } },
     } as any)) as any;
-    const data = res?.body ?? res;
+    const res = ret?.body ?? ret;
 
-    const deleted = Number(data?.deleted ?? 0);
-    const failures = data?.failures ?? [];
+    const deleted = Number(res?.deleted ?? 0);
+    const failures = res?.failures ?? [];
     return {
       total  : deleted,
       indexed: 0,
@@ -1515,7 +1516,7 @@ export class Chaser extends Cradle {
     })() as unknown as number;
   }
 
-  /** delAll：无论软删硬删，OpenSearch 侧结果都是「没有这条」，super 后直接按 id 物理删除 */
+  /** delAll：无论软删硬删，结果都是「没有这条」，super 后直接按 id 物理删除 */
   delAll(ids: string[], data?: Record<string, any>): number {
     return (async (): Promise<number> => {
       const count = await super.delAll(ids, data);
@@ -1525,15 +1526,15 @@ export class Chaser extends Cradle {
   }
 
   /**
-   * 自动同步的统一出口：osAutoSync 为 false 直接跳过（显式调 sync* 不受影响）；
-   * 失败不回滚、不影响写入方法的返回值（mongo 是权威数据源），仅按 osSyncError 告警，见 5.3
+   * 自动同步的统一出口：chaser.autoSync 为 false 直接跳过（显式调 sync* 不受影响）；
+   * 失败不回滚、不影响写入方法的返回值（mongo 是权威数据源），仅按 chaser.syncError 告警，见 5.5
    */
   private async autoSync(fn: () => Promise<SyncStat>): Promise<void> {
-    if (!this._osOpts.osAutoSync) return;
+    if (!this._opts.autoSync) return;
     try {
       await fn();
     } catch (err) {
-      this._osOpts.osSyncError(err, { index: this.getIndex() });
+      this._opts.syncError(err, { index: this.getIndex() });
     }
   }
 }
@@ -1549,7 +1550,7 @@ function walkSchema(
   schema    : Schema,
   prefix    : string,
   isRoot    : boolean,
-  wo        : { skipRoot: Set<string>; osAnalyzer?: string },
+  wo        : { skipRoot: Set<string>; analyzer?: string },
   out       : { leaves: OsLeaf[]; nestes: Map<string, boolean> },
 ): void {
   for (const [name, path] of Object.entries(schema.paths)) {
@@ -1590,12 +1591,12 @@ function walkSchema(
       }
       // 标量数组：按元素类型推导（OpenSearch 数组与标量同 mapping）
       const cast = (path as any).caster || (path as any).$embeddedSchemaType;
-      const leaf = cast ? getLeaf(full, opts, cast.instance, wo.osAnalyzer) : undefined;
+      const leaf = cast ? getLeaf(full, opts, cast.instance, wo.analyzer) : undefined;
       if (leaf) out.leaves.push(leaf);
       continue;
     }
 
-    const leaf = getLeaf(full, opts, inst, wo.osAnalyzer);
+    const leaf = getLeaf(full, opts, inst, wo.analyzer);
     if (leaf) out.leaves.push(leaf);
   }
 }
@@ -1609,7 +1610,7 @@ function getLeaf(
   name    : string,
   opts    : Record<string, any>,
   instance: string,
-  osAnalyzer?: string,
+  analyzer?: string,
 ): OsLeaf | undefined {
   // 向量字段：Number / [Number]，映射为 knn_vector，不支持全文与统计
   if (opts.vector !== undefined) {
@@ -1675,7 +1676,7 @@ function getLeaf(
   return {
     name,
     kind     : textable && termsize === 0 ? 'text' : kind,   // termsize: 0 时无 keyword 视角，主字段纯 text
-    analyzer : textable ? (opts.analyzer || osAnalyzer) : undefined,
+    analyzer : textable ? (opts.analyzer || analyzer) : undefined,
     termsize,
     textable,
     countable: opts.countable === true,
@@ -1690,7 +1691,7 @@ function getLeaf(
 function makeMapping(
   leaves: OsLeaf[],
   nestes: Map<string, boolean>,
-  osOpts: OsOpts,
+  opts  : OsOpts,
 ): Record<string, any> {
   const properties: Record<string, any> = {};
 
@@ -1713,16 +1714,16 @@ function makeMapping(
   }
 
   // 合并字段：不用 copy_to，内容一律由 getFullText() 自行拼装后随文档写入
-  properties[osOpts.osFullText] = {
+  properties[opts.fullText] = {
     type: 'text',
-    ...(osOpts.osAnalyzer ? { analyzer: osOpts.osAnalyzer } : {}),
+    ...(opts.analyzer ? { analyzer: opts.analyzer } : {}),
   };
   // 同步戳：syncDocs 每次写入时置为当前时间，不开放给 find / sort / statis 引用
-  properties[osOpts.osSyncTime] = { type: 'date' };
+  properties[opts.syncTime] = { type: 'date' };
 
   return {
     dynamic   : 'strict',
-    _source   : { excludes: [osOpts.osFullText] },   // 倒排照建，不占 _source 空间
+    _source   : { excludes: [opts.fullText] },   // 倒排照建，不占 _source 空间
     properties,
   };
 }
@@ -1872,11 +1873,6 @@ function textName(leaf: OsLeaf): string {
   return leaf.kind === 'text' ? leaf.name : leaf.name + '.text';
 }
 
-/** 是否向量 knn 子句（$vect 翻译产物，子句顶层 key 为 knn） */
-function isKnnCond(clause: Record<string, any>): boolean {
-  return !!clause && Object.prototype.hasOwnProperty.call(clause, 'knn');
-}
-
 /**
  * and 语境发射：叶子条件按 nested path 链归组、由内向外逐层包裹为一个 nested 子句（同一 path
  * 的多个条件须合并且于同一元素满足，见 1.3），其余子句（ids / $or / $not 等）原样并列
@@ -1906,6 +1902,11 @@ function emitAnd(conds: OsCond[]): Record<string, any>[] {
     out[at] = wrapped;
   }
   return out;
+}
+
+/** 是否向量 knn 子句（$vect 翻译产物，子句顶层 key 为 knn） */
+function isKnnCond(clause: Record<string, any>): boolean {
+  return !!clause && Object.prototype.hasOwnProperty.call(clause, 'knn');
 }
 
 /** 是否普通对象（排除 null / Date / 数组） */

@@ -3,21 +3,22 @@
 /** 分词器：输入文本，返回词条数组 */
 export type MsSegmenter = (text: string) => string[];
 
-/** Schema 级扩展选项：MS 检索的可调项，随 new Schema(definition, options) 传入 */
-export interface MsSchemaOpts {
+/** Chaser 扩展选项：MS 检索的可调项，随 new Schema(definition, { chaser: { ... } }) 传入 */
+export interface ChaserOpts {
   /** 分词器，默认 intlSegmenter；可换 buildJiebaSegmenter / 自定义 */
-  msSegmenter?: MsSegmenter;
+  segmenter?: MsSegmenter;
   /** 是否由组件自动建 text 索引，默认 false；自行创建索引时保持不设 / false */
-  msAutoIndex?: boolean;
-  /** 全文字段名，默认 '_text' */
-  msFullText?: string;
+  autoIndex?: boolean;
+  /** 全文字段名，默认 '_text'  */
+  fullText? : string;
   /** 打分字段名，默认 '_score' */
-  msScoreKey?: string;
+  scoreKey? : string;
 }
 
-/** Schema 搜索配置项 */
+/** Chaser 选项的规范化形式（默认值已填，见 4.1） */
 export interface MsOpts {
   segmenter: MsSegmenter;
+  autoIndex: boolean;
   fullText : string;
   scoreKey : string;
 }
