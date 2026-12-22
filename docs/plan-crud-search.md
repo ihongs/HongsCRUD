@@ -3,6 +3,7 @@
 - 20260820：新的基于 Elasticsearch 的 `search` 和 `counts` 组件。
 - 20260822：对齐现行代码并清理已完成项（`types.ts` 的 `wd`、`Cradle.add` / `set` 的元组返回）；`setAll` 已改为逐个调 `set`、另有 `putAll` 走 `updateMany`，Chaser 的覆盖面相应调整为 `add` / `set` / `putAll` / `delAll`；ES 查询不加软删除条件等口径统一；第 6 节改为分阶段任务表。
 - 20260823：initIndex(force) 拆分为 initIndex() 和 makeIndex()，initIndex 先删后建，makeIndex 缺失才建。canSync 改名 syncable，canText 改名 textable。
+- 20261222：取消 `wd`，全文检索改为顶层 `$text`（兼容 mongo `$text` 写法，支持 `$path` / `$boost` / `$logic`）；字段级 `$search` 支持对象形式 `{ query, boost?, logic? }`；新增顶层 `$vect` 向量检索（`{ $vector, $path?, $boost?, $limit?, $least? }`），移除字段级 `$vector`；ES / OpenSearch 两侧同步调整。
 
 ## 0. 总体设计
 

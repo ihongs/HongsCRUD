@@ -1,6 +1,6 @@
 import { randomBytes, pbkdf2Sync } from 'crypto';
 import { regCrud, Cradle, type Context, type SearchResult } from 'hongs-crud';
-import { Chaser } from 'hongs-crud/cs';
+import { Chaser } from 'hongs-crud/ms';
 import { userSchema, userApiKeySchema } from '../schemas/user';
 
 /* ---------- User (users) ---------- */
