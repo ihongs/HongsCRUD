@@ -24,8 +24,8 @@ HongsCRUD/
 │   │   ├── index.ts             Cradle（CRUD 基类）+ 注册器（Crud/Func/Role/Hook）+ callFunc
 │   │   ├── types.ts             共享类型（SearchParams / Context / Crud 等）
 │   │   ├── ms/                  MS 检索组件：MongoDB text 索引 + 分词
-│   │   ├── es/                  ES 检索组件：ElasticSearch 查询 + 自动同步
-│   │   ├── os/                  OS 检索组件：OpenSearch 查询 + 自动同步（与 es 平级、互不依赖）
+│   │   ├── es/                  ES 检索组件：ElasticSearch 查询 + 同步
+│   │   ├── os/                  OS 检索组件：OpenSearch 查询 + 同步
 │   │   └── kv/                  键值组件：接口 + mongo / redis 实现
 │   ├── test/                    测试（crud / ms / es / os / kv）
 │   ├── dist/                    构建产物

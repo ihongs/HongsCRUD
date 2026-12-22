@@ -601,7 +601,7 @@ const articleSchema = new Schema({ /* ... */ }, {
 
 `Chaser` 继承自 `Cradle`，在保留全部 CRUD 能力的基础上，把 `search` / `statis` 的查询执行搬到 Elasticsearch 或 OpenSearch（全文检索、多条件过滤、聚合统计），并在写入后自动同步索引。适合数据量大、需要全文检索或复杂筛选联动的场景；mongo 始终是权威数据源，ES / OpenSearch 只承担查询。
 
-两个子项目 `hongs-crud/es` 与 `hongs-crud/os` 平级、互不依赖（`src/os` 不引用 `src/es`），查询语法、mapping 推导、同步机制与索引维护规则完全一致，仅引入路径、客户端包与少量引擎差异（见 5.7）。下文未特别说明处两者通用，统称「引擎」。
+两个子项目 `hongs-crud/es` 与 `hongs-crud/os` 平级、互不依赖，查询语法、mapping 推导、同步机制与索引维护规则完全一致，仅引入路径、客户端包与少量引擎差异（见 5.7）。下文未特别说明处两者通用，统称「引擎」。
 
 ### 5.1 引入与初始化
 
