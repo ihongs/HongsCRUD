@@ -13,14 +13,17 @@ import { handleStatic } from './api/static';
 import { handleRest } from './api/rest';
 
 const PORT = Number(process.env.PORT) || 3000;
-const BASE_HREF = process.env.BASE_HREF || 'http://localhost:' + PORT;
+const WWW_DIR = process.env.WWW_DIR || './data/www';
+const WWW_URI = process.env.WWW_URI || `http://localhost:${PORT}`;
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/crud';
 
-// ES 客户端，辅助检索
-// import { setEsClient } from 'hongs-crud/es';
+// 搜索引擎客户端，辅助检索
+// import { setClient } from 'hongs-crud/es';
 // import { Client } from '@elastic/elasticsearch';
-// const ES_URL = process.env.ES_URL || 'http://127.0.0.1:9200';
-// setEsClient(new Client({ node: ES_URL }));
+// import { setClient } from 'hongs-crud/os';
+// import { Client } from '@opensearch-project/opensearch';
+// const SE_NODE = process.env.SE_NODE || 'http://localhost:9200';
+// setClient(new Client({ node: SE_NODE }));
 
 // 确保 JWT_SECRET 在启动时已设置
 void process.env.JWT_SECRET;
@@ -66,11 +69,11 @@ async function main() {
   });
 
   app.listen(PORT, () => {
-    console.log(`[api] listening on ${BASE_HREF}` );
+    console.log(`[api] listening on ${WWW_URI}`);
     console.log('[api] POST /api/rpc JSON RPC 2.0');
     console.log('[api] GET  /api/sse?token=... SSE stream');
     console.log('[api] PUT  /api/upload?token=... raw upload');
-    console.log(`[api] GET  /* files in "${process.env.WWW_DIR || './data/www'}"`);
+    console.log(`[api] GET  /* files in "${WWW_DIR}"`);
   });
 }
 

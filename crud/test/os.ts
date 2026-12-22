@@ -198,10 +198,10 @@ async function main(): Promise<void> {
   assert('statis.role', hitMap(c1.hits.role), { admin: 1, user: 2 });
   assert('statis.age', hitMap(c1.hits.age), { 20: 1, 30: 1, 40: 1 });
 
-  const c2 = await statis(cf, { sels: { status: ['draft'] } });
-  assert('statis sels 联动 total = 2', c2.total, 2);
-  assert('statis sels 已选字段自身不套用（全量分布）', hitMap(c2.hits.status), { draft: 2, published: 1 });
-  assert('statis sels 其他字段套用（draft 内的 role）', hitMap(c2.hits.role), { admin: 1, user: 1 });
+  const c2 = await statis(cf, { sift: { status: ['draft'] } });
+  assert('statis sift 联动 total = 2', c2.total, 2);
+  assert('statis sift 已选字段自身不套用（全量分布）', hitMap(c2.hits.status), { draft: 2, published: 1 });
+  assert('statis sift 其他字段套用（draft 内的 role）', hitMap(c2.hits.role), { admin: 1, user: 1 });
 
   /* ---------- 1.5) refs：Chaser 复用脱离 Cradle 的补充函数 ---------- */
   console.log('\n--- 1.5) refs：search / statis 补充关联 ---');
@@ -257,9 +257,9 @@ async function main(): Promise<void> {
   // works.tag 走 reverse_nested 取父文档数；job three 无 works 记缺失空串键
   assert('statis works.tag（父文档数 + 缺失）', hitMap(c4.hits['works.tag']), { x: 2, y: 1, '': 1 });
 
-  const c5 = await statis(cn, { sels: { status: ['a'] } });
-  assert('statis sels total = 2', c5.total, 2);
-  assert('statis sels works.tag', hitMap(c5.hits['works.tag']), { x: 1, y: 1, '': 1 });
+  const c5 = await statis(cn, { sift: { status: ['a'] } });
+  assert('statis sift total = 2', c5.total, 2);
+  assert('statis sift works.tag', hitMap(c5.hits['works.tag']), { x: 1, y: 1, '': 1 });
 
   /* ---------- 4) syncDocs 直接文档同步 ---------- */
   console.log('\n--- 4) syncDocs 直接文档同步 ---');

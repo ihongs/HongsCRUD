@@ -494,22 +494,22 @@ export class Cradle implements Crud {
   }
 
   statis(params: StatisParams, ctx: Context): StatisResult {
-    const { id, find = {}, sels, cols, refs, tops = 10 } = params;
+    const { id, find = {}, sift, cols, refs, tops = 10 } = params;
     const Model = this.getModel();
     const sdel  = this.getSoftDeleteCond();
 
     const baseCond: Record<string, any> = mixFinds(id, find, sdel);
 
-    // sels 转 $in 查询（空数组视为没值，不生成任何条件）
+    // sift 转 $in 查询（空数组视为没值，不生成任何条件）
     const selConds: Record<string, any> = {};
-    if (sels) {
-      for (const [field, values] of Object.entries(sels)) {
+    if (sift) {
+      for (const [field, values] of Object.entries(sift)) {
         if (!Array.isArray(values) || !values.length) continue;
         selConds[field] = { $in: values };
       }
     }
 
-    // 应用全部条件（find + sdel + sels 中所有非空）
+    // 应用全部条件（find + sdel + sift 中所有非空）
     const totalCond    = { ...baseCond, ...selConds };
     const totalPromise = Model.countDocuments(totalCond).exec();
 
@@ -524,8 +524,8 @@ export class Cradle implements Crud {
     }
 
     // 分两组：
-    // A. unselTargets  —— sels 中没选：共享扫描
-    // B.   selTargets  —— sels 中有选：单独统计
+    // A. unselTargets  —— sift 中没选：共享扫描
+    // B.   selTargets  —— sift 中有选：单独统计
     const unselTargets: string[] = [];
     const   selTargets: string[] = [];
     for (const f of targets) {
@@ -554,7 +554,7 @@ export class Cradle implements Crud {
     // 结果合并 + 格式化 Map（共享 Promise list 与单独 Promise list 合并输出）
     const resultsByName: Record<string, Promise<any[]>> = {};
 
-    // ---- A 组：共享一次 $match（find + sdel + 所有 sels 条件），单 $facet 搞定 ----
+    // ---- A 组：共享一次 $match（find + sdel + 所有 sift 条件），单 $facet 搞定 ----
     if (unselTargets.length) {
       const sharedFacet: Record<string, any[]> = {};
       for (const f of unselTargets) {

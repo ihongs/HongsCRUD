@@ -523,19 +523,19 @@ async function main(): Promise<void> {
   assert('hits 只含 status', Object.keys(st2.hits).sort(), ['status']);
   assert('hits.status', hitMap(st2.hits.status), { draft: 3, published: 2, archived: 1 });
 
-  // ---------- 8.3) sels 联动 ----------
+  // ---------- 8.3) sift 联动 ----------
   //   status: 排除自身条件，返回全量分布（draft/published/archived）
   //   role  : 应用 status=draft 条件，只看 draft 文档的 role 分布
-  console.log('\n--- 8.3) sels 联动：sels.status = [draft] ---');
-  const st3 = await callStatis(statisCrud, { sels: { status: ['draft'] } });
+  console.log('\n--- 8.3) sift 联动：sift.status = [draft] ---');
+  const st3 = await callStatis(statisCrud, { sift: { status: ['draft'] } });
   assert('total = 3（draft 的 3 条）', st3.total, 3);
-  assert('hits.status（不应用自身 sels，全量）', hitMap(st3.hits.status), { draft: 3, published: 2, archived: 1 });
+  assert('hits.status（不应用自身 sift，全量）', hitMap(st3.hits.status), { draft: 3, published: 2, archived: 1 });
   assert('hits.role（应用 status=draft 过滤）', hitMap(st3.hits.role), { admin: 1, user: 2 });
 
-  // ---------- 8.4) sels 空数组（等同没传） ----------
-  console.log('\n--- 8.4) sels 空数组：sels.status = [] ---');
-  const st4 = await callStatis(statisCrud, { sels: { status: [] } });
-  assert('total = 6（空 sels 不影响）', st4.total, 6);
+  // ---------- 8.4) sift 空数组（等同没传） ----------
+  console.log('\n--- 8.4) sift 空数组：sift.status = [] ---');
+  const st4 = await callStatis(statisCrud, { sift: { status: [] } });
+  assert('total = 6（空 sift 不影响）', st4.total, 6);
   assert('hits.status', hitMap(st4.hits.status), { draft: 3, published: 2, archived: 1 });
   assert('hits.role'  , hitMap(st4.hits.role)  , { admin: 3, user: 3 });
 

@@ -224,14 +224,14 @@ mongoose 选项到 JSON Schema 的映射：
 // 请求
 {
   find: { status: 'active' },         // 基础过滤
-  sels: { status: ['active'] },       // 联动已选；空数组视为没选
+  sift: { status: ['active'] },       // 联动已选；空数组视为没选
   tops: 10,                           // 每字段取前 N，默认 10；也可按字段 { status: 5 }
   refs: true,                         // 关联数据：true 全部，或 {字段名: 1} 白名单，规则同 search
 }
 
 // 返回
 {
-  total: 35,                          // 应用 sels 已选条件后的总文档数
+  total: 35,                          // 应用 sift 已选条件后的总文档数
   hits : {                            // 每字段 [{value, count}]，按 count 降序
     status: [{ value: 'active', count: 28 }, { value: 'frozen', count: 5 }, { value: 'closed', count: 2 }],
     roles : [{ value: 'user', count: 32 }, { value: 'admin', count: 3 }],
@@ -243,11 +243,11 @@ mongoose 选项到 JSON Schema 的映射：
 }
 ```
 
-`sels` 联动规则：
+`sift` 联动规则：
 
 - 任一非空数组转为 `$in` 并入总过滤条件，`total` 反映该条件下的总数。
-- 已选字段不应用自己的 `sels` 条件（避免无法继续筛选该字段其他选项）。
-- 其他字段应用所有 `sels` 条件，结果相互联动。
+- 已选字段不应用自己的 `sift` 条件（避免无法继续筛选该字段其他选项）。
+- 其他字段应用所有 `sift` 条件，结果相互联动。
 
 `hits` 桶结构：`value` 统一 `String()` 化（ObjectId / Date / 数字都可直接作键比对），字段缺失的文档记 `value: ''`；同 `count` 的桶顺序不保证稳定，按 `value` 对齐而非下标。
 

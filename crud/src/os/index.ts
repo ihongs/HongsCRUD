@@ -1177,16 +1177,16 @@ export class Chaser extends Cradle {
   }
 
   /**
-   * 分面统计（见 4 节）：一次请求完成全部字段统计--query 只含 find + id（不含 sels），
-   * 每个统计字段一个 filter 聚合（条件为除自身外的 sels）内嵌 terms 子聚合，nested 字段再套
-   * nested + reverse_nested（同 path 的 sels 下移到 nested 内部，见 1.3）取父文档数，
-   * total 用应用全部 sels 的额外 filter 聚合的 doc_count（精确值，与 hits 无关）
+   * 分面统计（见 4 节）：一次请求完成全部字段统计--query 只含 find + id（不含 sift），
+   * 每个统计字段一个 filter 聚合（条件为除自身外的 sift）内嵌 terms 子聚合，nested 字段再套
+   * nested + reverse_nested（同 path 的 sift 下移到 nested 内部，见 1.3）取父文档数，
+   * total 用应用全部 sift 的额外 filter 聚合的 doc_count（精确值，与 hits 无关）
    */
   statis(params: StatisParams, ctx: Context): StatisResult {
     return (async (): Promise<StatisResult> => {
       await this.makeIndex();
 
-      const { id, find, sels, cols, refs, tops = 10 } = params;
+      const { id, find, sift, cols, refs, tops = 10 } = params;
       const cond  = mixFinds(id, find);
       if (cond.$vect !== undefined) {
         throw new CrudError(
@@ -1195,12 +1195,12 @@ export class Chaser extends Cradle {
           { operator: '$vect' },
         );
       }
-      const query = this.getQuery(cond);   // 不含 sels，各聚合自行叠加，见 4 节
+      const query = this.getQuery(cond);   // 不含 sift，各聚合自行叠加，见 4 节
 
-      // sels -> 条件（空数组视为没选，不生成条件），联动语义与 Cradle.statis 一致
+      // sift -> 条件（空数组视为没选，不生成条件），联动语义与 Cradle.statis 一致
       const selConds: Record<string, OsCond[]> = {};
-      if (sels) {
-        for (const [field, values] of Object.entries(sels)) {
+      if (sift) {
+        for (const [field, values] of Object.entries(sift)) {
           if (!Array.isArray(values) || !values.length) continue;
           const conds: OsCond[] = [];
           this.fieldConds(conds, field, { $in: values });
@@ -1222,7 +1222,7 @@ export class Chaser extends Cradle {
         return 0;
       };
 
-      // 总数：应用 find + id + 全部 sels；无 sels 时 match_all 即 query 命中数
+      // 总数：应用 find + id + 全部 sift；无 sift 时 match_all 即 query 命中数
       const totalConds  = Object.values(selConds).flat();
       const totalFilter = totalConds.length ? { bool: { filter: emitAnd(totalConds) } } : { match_all: {} };
       const aggs: Record<string, any> = { __total: { filter: totalFilter } };
@@ -1235,12 +1235,12 @@ export class Chaser extends Cradle {
         const topN  = topsFor(f);
         const size  = topN > 0 ? topN : TERMS_MAX;   // 0 = 不限，取 OpenSearch 桶上限约定值
 
-        // 除自身外的 sels：与被统计字段同 nested path（chain 为其前缀）的条件下移到 nested
+        // 除自身外的 sift：与被统计字段同 nested path（chain 为其前缀）的条件下移到 nested
         // 内部过滤（元素级联动，见 1.3），其余留在外层 filter（父文档上下文）
         const outer : OsCond[] = [];
         const levels: OsCond[][] = chain.map(() => []);
         for (const [sf, cs] of Object.entries(selConds)) {
-          if (sf === f) continue;   // 已选字段统计自身时不套自己的 sels，见 4 节
+          if (sf === f) continue;   // 已选字段统计自身时不套自己的 sift，见 4 节
           for (const c of cs) {
             const s = c.chain ?? [];
             if (s.length && s.length <= chain.length && s.every((p, i) => p === chain[i])) {

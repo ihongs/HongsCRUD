@@ -22,7 +22,7 @@ export interface VectSpec {
   $least?: number;
 }
 
-export type SelsSpec = Record<string, any[] >; // 已选 {field: [value1, value2, ...]}
+export type SiftSpec = Record<string, any[] >; // 已选 {field: [value1, value2, ...]}
 export type SortSpec = Record<string, 1 | -1>;
 export type ColsSpec = Record<string, 1 | 0 >;
 export type RefsSpec = boolean | Record<string, 1 | 0 >; // true 全部或 {field: 1}，undefined/null 等同 false 不取
@@ -108,7 +108,7 @@ export interface SearchResult {
 export interface StatisParams {
   id?: string | string[];
   find?: FindSpec;
-  sels?: SelsSpec;
+  sift?: SiftSpec;
   cols?: ColsSpec;
   refs?: RefsSpec;
   tops?: TopsSpec;
@@ -118,7 +118,7 @@ export interface StatisParams {
 export interface StatisResult {
   hits : Record<string, any[]>; // 统计数据 {field: [{value: 'value1', count: 20}, {value: 'value2', count: 10}]}
   refs?: Record<string, any[]>; // 关联数据 {field: [{_id: '12', name: '关联项1'}, {_id: '34', name: '关联项2'}]}
-  total: number; // 总数，范围：find + sels
+  total: number; // 总数，范围：find + sift
   [key: string]: any;
 }
 
