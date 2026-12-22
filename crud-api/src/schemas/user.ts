@@ -17,8 +17,8 @@ export const userSchema = new Schema(
     softDelete: true,
     timestamps: true,
     limitDef: 20,
-    // ms/Chaser：分词器默认 intlSegmenter；msAutoIndex 开启后由插件自动建全文字段 text 索引
-    msAutoIndex: true,
+    // ms/Chaser：分词器默认 intlSegmenter；chaser.autoIndex 开启后由插件自动建全文字段 text 索引
+    chaser: { autoIndex: true },
   } as any,
 );
 

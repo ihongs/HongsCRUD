@@ -67,7 +67,7 @@ export class User extends Chaser {
 
   /**
    * 管理端搜索：强制剔除 password / passsalt，任何 cols 组合都拿不到。
-   * wd 交给底层 $text，不做正则回退。
+   * 关键词经 find.$text 交给底层分词检索，不做正则回退。
    */
   override search(params: any, ctx: Context): SearchResult {
     params = { ...(params || {}) };

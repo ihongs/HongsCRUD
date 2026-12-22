@@ -10,7 +10,7 @@
     <div class="card border-0 shadow-sm mb-3">
       <div class="card-body d-flex flex-wrap gap-2">
         <input
-          v-model.trim="wd"
+          v-model.trim="keyword"
           class="form-control"
           style="max-width: 260px"
           placeholder="搜索用户名 / 姓名 / 手机 / 邮箱"
@@ -222,7 +222,7 @@ const session = useSessionStore();
 const route = useRoute();
 const router = useRouter();
 
-const wd = ref(typeof route.query.wd === 'string' ? route.query.wd : '');
+const keyword = ref(typeof route.query.keyword === 'string' ? route.query.keyword : '');
 const role = ref('');
 const start = ref(0);
 const limit = 20;
@@ -268,8 +268,10 @@ async function load() {
       limit,
       mode: 'list-total',   // 分页需 total：0.2.5 起缺省只返回 list
     };
-    if (wd.value) params.wd = wd.value;
-    if (role.value) params.find = { roles: role.value };
+    const find: Record<string, any> = {};
+    if (keyword.value) find.$text = { $search: keyword.value };
+    if (role.value) find.roles = role.value;
+    if (Object.keys(find).length) params.find = find;
 
     const res = await searchUsers(params);
     list.value = (res.list || []) as UserRow[];
@@ -287,7 +289,7 @@ function applySearch() {
 }
 
 function resetSearch() {
-  wd.value = '';
+  keyword.value = '';
   role.value = '';
   start.value = 0;
   load();
@@ -443,11 +445,11 @@ onMounted(() => {
 });
 
 watch(
-  () => route.query.wd,
+  () => route.query.keyword,
   (v) => {
     const next = typeof v === 'string' ? v : '';
-    if (next && next !== wd.value) {
-      wd.value = next;
+    if (next && next !== keyword.value) {
+      keyword.value = next;
       start.value = 0;
       load();
     }

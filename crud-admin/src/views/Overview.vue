@@ -152,7 +152,7 @@ function formatTime(v?: string): string {
 }
 
 function openUser(u: RecentUser) {
-  router.push({ path: '/users', query: { wd: u.username } });
+  router.push({ path: '/users', query: { keyword: u.username } });
 }
 
 async function load() {
