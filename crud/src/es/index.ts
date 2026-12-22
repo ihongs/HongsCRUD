@@ -918,7 +918,7 @@ export class Chaser extends Cradle {
   /**
    * sort -> ES sort 数组：打 keyword 主视角（即本名，见 termName），nested 字段补 nested 与 mode（升 min / 降 max），见 1.3
    * params 透传以便按参数动态排序（如按距离排序的相对坐标）
-   * protected 供子类接入（见 README 4.4）
+   * protected 供子类接入（见 README 5.4）
    */
   protected getSort(sort: SortSpec, params: SearchParams): Record<string, any>[] {
     const out: Record<string, any>[] = [];
@@ -1506,7 +1506,7 @@ export class Chaser extends Cradle {
 
   /**
    * 自动同步的统一出口：chaser.autoSync 为 false 直接跳过（显式调 sync* 不受影响）；
-   * 失败不回滚、不影响写入方法的返回值（mongo 是权威数据源），仅按 chaser.syncError 告警，见 5.5
+   * 失败不回滚、不影响写入方法的返回值（mongo 是权威数据源），仅按 chaser.syncError 告警，见 5.3
    */
   private async autoSync(fn: () => Promise<SyncStat>): Promise<void> {
     if (!this._opts.autoSync) return;
