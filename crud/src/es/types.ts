@@ -1,5 +1,9 @@
 // AI 注意：我有对齐强迫症，不要删除用于对齐的空格
 
+import type { Find, FindParams } from '../types';
+
+export type { TextSpec, VectSpec } from '../types';
+
 // Chaser（ES 检索组件）的类型声明，经 subpath 'hongs-crud/es' 导出；
 // 主入口 hongs-crud 不含本目录，用不到搜索的项目无需安装 @elastic/elasticsearch。
 // 同步选项见 docs/plan-crud-search.md 5.2，Schema 扩展选项与字段扩展项见 1.1。
@@ -32,7 +36,7 @@ export interface SyncStat {
 export interface EsSchemaOpts {
   /** ES 索引名，默认取 collection */
   esIndex?: string;
-  /** 合并搜索字段名，wd 的查询目标，默认 'fullText' */
+  /** 合并搜索字段名，顶层 $text 缺省 $path 的查询目标，默认 'fullText' */
   esFullText?: string;
   /** 同步戳字段名，每次写入 ES 时置为当前时间，默认 'syncTime' */
   esSyncTime?: string;
@@ -44,11 +48,19 @@ export interface EsSchemaOpts {
   esSyncError?: (err: any, info: Record<string, any>) => void;
 }
 
+/** 向量字段配置：映射为 dense_vector，供顶层 $vect 检索 */
+export interface VectorOpts {
+  /** 向量维度，必填正整数 */
+  dims: number;
+  /** 相似度度量，默认 'cosine'；映射为 ES similarity / OpenSearch space_type */
+  similarity?: 'cosine' | 'l2' | 'dot';
+}
+
 /** 字段级扩展项：是否入索引 / 并入全文、nested 与分词器，随字段定义传入 */
 export interface EsFieldOpts {
-  /** 是否纳入 ES 索引，默认 true；false 则该字段（容器字段则整棵子树）不进 ES，find / wd / sort 均不可用 */
+  /** 是否纳入 ES 索引，默认 true；false 则该字段（容器字段则整棵子树）不进 ES，find / $text / sort 均不可用 */
   syncable?: boolean;
-  /** String 是否附 .text 子字段并入全文（wd 可搜），默认 false；只有 textable: true 的 String 视为文本 */
+  /** String 是否附 .text 子字段并入全文（$text / 字段级 $search 可搜），默认 false；只有 textable: true 的 String 视为文本 */
   textable?: boolean;
   /** 数组子文档声明 nested 才保留元素关联（映射为 ES nested），默认按扁平模式 */
   nested?: boolean;
@@ -56,6 +68,8 @@ export interface EsFieldOpts {
   analyzer?: string;
   /** textable 的 keyword 主视角截断阈值（ignore_above）：默认 256；0 不要 keyword 视角（主字段纯 text，等值 / 排序 / 聚合不可用）；-1 不限 */
   termsize?: number;
+  /** 向量字段配置（Number / [Number]）：映射为 dense_vector，仅支持顶层 $vect 查询，不可排序 / 统计 */
+  vector?: VectorOpts;
 }
 
 /** Schema 扩展选项的规范化形式（默认值已填，见 1.1） */
@@ -71,16 +85,34 @@ export interface EsOpts {
 /** 叶子字段的推导结果：ES 类型、分词器与清单归属 */
 export interface EsLeaf {
   name     : string;                          // 完整点号路径，即 keyword 主视角字段名
-  kind     : 'keyword' | 'text' | 'double' | 'boolean' | 'date';   // 主字段类型：String 默认 keyword，textable 且 termsize: 0 时纯 text
+  kind     : 'boolean' | 'date' | 'double' | 'keyword' | 'text' | 'vector';   // 主字段类型：String 默认 keyword，textable 且 termsize: 0 时纯 text
   analyzer?: string;                          // .text 视角分词器：字段级 analyzer > Schema 级 esAnalyzer
   termsize?: number;                          // keyword 主视角截断阈值（ignore_above），仅 textable 生效，见 leafMapping
   textable : boolean;                         // String 标了 textable: true，附 .text 子字段并入全文
   countable: boolean;                         // 字段定义项标了 countable: true
+  vector?  : { dims: number; similarity: 'cosine' | 'l2' | 'dot' };   // 向量字段配置（规范化后 similarity 已填默认）
+}
+
+/** ES find 接口：在通用 Find 上增加 ES 查询相关的额外函数 */
+export interface EsFind extends Find {
+  /** 绑定 ES 查询的 track_total_hits，默认 false；count 会自动置为 true */
+  total(total: boolean): this;
+  /** 打分模式：0 不打分 / 1 仅搜索条件打分 / 2 搜索条件与正向条件均参与打分 */
+  score(mode: 0 | 1 | 2): this;
+  /** 获取 ES 查询结果并暂存（同一查询重复调用返回同一结果） */
+  query(): Promise<any>;
 }
 
 /** 翻译的中间态：完整 ES 子句；叶子字段条件另带所属 nested path 链，供 and 语境归组 */
 export interface EsCond {
   clause   : Record<string, any>;
   chain?   : string[];
-  score?   : 1 | 2;    // 打分等级：1 = 搜索条件，2 = 正条件；'search' 模式取 1，'filter' 模式取 1 与 2；缺省不参与
+  score?   : 1 | 2;    // 打分等级：1 = 搜索条件，2 = 正向条件；'search' 模式取 1，'filter' 模式取 1 与 2；缺省不参与
+}
+
+/** $search 对象形式参数：query 必填，boost 加权，logic 词间关系（all -> and，any -> or） */
+export interface SearchSpec {
+  query : string;
+  boost?: number;
+  logic?: 'all' | 'any';
 }

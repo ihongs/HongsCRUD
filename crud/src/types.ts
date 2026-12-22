@@ -4,6 +4,24 @@ import type { Document } from 'mongoose';
 
 export type FindMode = 'only-total' | 'list-total' | 'list-more';
 export type FindSpec = Record<string, any>;
+
+/** 顶层全文检索条件：兼容 mongo 的 { $text: { $search } }，$path / $boost / $logic 为 Chaser 扩展 */
+export interface TextSpec {
+  $search: string;
+  $path? : string | string[];
+  $boost?: number;
+  $logic?: 'all' | 'any';
+}
+
+/** 顶层向量检索条件：$limit 即 k，$least 即 minScore，$path 默认取首个向量字段 */
+export interface VectSpec {
+  $vector: number[];
+  $path? : string;
+  $boost?: number;
+  $limit?: number;
+  $least?: number;
+}
+
 export type SelsSpec = Record<string, any[] >; // 已选 {field: [value1, value2, ...]}
 export type SortSpec = Record<string, 1 | -1>;
 export type ColsSpec = Record<string, 1 | 0 >;
@@ -48,9 +66,27 @@ export interface DeleteResult {
   [key: string]: any;
 }
 
+/** find 的执行接口：all 走 find.exec，one 走 findOne.exec，count 调 countDocuments */
+export interface Find {
+  all  (): Promise<any[ ]>;
+  one  (): Promise<any   >;
+  count(): Promise<number>;
+}
+
+/**
+ * find 查询参数：同 SearchParams，id 等无关字段会被忽略
+ */
+export interface FindParams {
+  find? : FindSpec;
+  cols? : ColsSpec;
+  sort? : SortSpec;
+  start?: number;
+  limit?: number;
+  [key: string]: any;
+}
+
 export interface SearchParams {
   id?: string | string[];
-  wd?: string;
   mode?: FindMode;
   find?: FindSpec;
   sort?: SortSpec;
@@ -71,7 +107,6 @@ export interface SearchResult {
 
 export interface StatisParams {
   id?: string | string[];
-  wd?: string;
   find?: FindSpec;
   sels?: SelsSpec;
   cols?: ColsSpec;

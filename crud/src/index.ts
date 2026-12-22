@@ -11,6 +11,9 @@ import type {
   RefPath,
   RefsSpec,
   ColsSpec,
+  SortSpec,
+  Find,
+  FindParams,
   SearchParams,
   SearchResult,
   CreateParams,
@@ -135,6 +138,50 @@ export enum CrudErrno {
   ALTER_REJECTED = -32009,
 }
 
+/* ---------- FindChain ---------- */
+
+class FindChain implements Find {
+  private readonly _model: Model<any>;
+  private readonly _cond : Record<string, any>;
+  private readonly _cols? : ColsSpec;
+  private readonly _sort? : SortSpec;
+  private readonly _start?: number;
+  private readonly _limit?: number;
+
+  constructor(model: Model<any>, params: FindParams) {
+    this._model = model;
+    this._cond  = params.find || {};
+    this._cols  = params.cols;
+    this._sort  = params.sort;
+    this._start = params.start;
+    this._limit = params.limit;
+  }
+
+  /** 执行 find.exec，返回文档数组 */
+  all(): Promise<any[]> {
+    return this.apply(this._model.find(this._cond)).exec();
+  }
+
+  /** 执行 findOne.exec，返回单条文档或 null */
+  one(): Promise<any> {
+    return this.apply(this._model.findOne(this._cond)).exec();
+  }
+
+  /** 调 countDocuments 计数（忽略 cols / sort / start / limit） */
+  count(): Promise<number> {
+    return this._model.countDocuments(this._cond).exec();
+  }
+
+  /** 套用 select / sort / skip / limit */
+  private apply(q: any): any {
+    if (this._cols ) q.select(this._cols as any);
+    if (this._sort ) q.sort  (this._sort as any);
+    if (this._start) q.skip  (this._start);
+    if (this._limit) q.limit (this._limit);
+    return q;
+  }
+}
+
 /* ---------- Cradle ---------- */
 
 export class Cradle implements Crud {
@@ -224,6 +271,16 @@ export class Cradle implements Crud {
   /* ---------- core methods ---------- */
 
   /**
+   * 按条件构造查询（promise 风格）
+   * params.find 为查询条件，cols / sort / start / limit 对应 select / sort / skip / limit；
+   * 忽略 id 等无关字段，可直接传入 SearchParams 等 params 对象；
+   * all 走 find.exec 返回文档数组，one 走 findOne.exec 返回单条或 null，count 调 countDocuments 返回总数
+   */
+  find(params: FindParams = {}): Find {
+    return new FindChain(this.getModel(), params);
+  }
+
+  /**
    * 添加一个文档
    * 触发完整 validator
    * 返回 [ doc, id ]
@@ -280,7 +337,7 @@ export class Cradle implements Crud {
    */
   putAll(ids: string[], data : Record<string, any>): number {
     const Model = this.getModel();
-    const cond = mixFinds(ids, undefined);
+    const cond = mixFinds(ids);
     return Model.updateMany(cond, { $set: data }).exec()
       .then(res => Number(res.modifiedCount ?? 0)) as unknown as number;
   }
@@ -291,7 +348,7 @@ export class Cradle implements Crud {
    */
   delAll(ids: string[], data?: Record<string, any>): number {
     const Model = this.getModel();
-    const cond = mixFinds(ids, undefined);
+    const cond = mixFinds(ids);
     const sdel = this.getSoftDeleteData();
     if (sdel) {
       // 排除已伪删除的, 免得重复标记刷新删除时间
@@ -309,9 +366,8 @@ export class Cradle implements Crud {
    * action 可选 update,delete
    */
   chkIds(ids: string[], find?: Record<string, any>, loose?: boolean, action: string = 'update'): Promise<string[]> {
-    const Model = this.getModel();
-    const cond = mixFinds(ids, undefined, find);
-    return Model.find(cond).select('_id').lean().exec()
+    const cond = mixFinds(ids, find);
+    return this.find({ find: cond, cols: { _id: 1 } }).all()
       .then(docs => {
         const   existIds = new Set(docs.map(doc => String((doc as any)._id)));
         const   operable: string[] = [];
@@ -389,10 +445,9 @@ export class Cradle implements Crud {
   }
 
   search(params: SearchParams, ctx: Context): SearchResult {
-    const { id, wd, mode, find = {}, sort, cols, refs, start = 0 } = params;
-    const Model = this.getModel();
+    const { id, mode, find = {}, sort, cols, refs, start = 0 } = params;
     const sdel  = this.getSoftDeleteCond();
-    const cond  = mixFinds(id, wd, find, sdel);
+    const cond  = mixFinds(id, find, sdel);
 
     // 0 不限，默认 limitDef，受 limitMax 约束
     const opts  = (this.getSchema() as any).options || {};
@@ -407,14 +462,11 @@ export class Cradle implements Crud {
       );
     }
 
-    const buildQuery = () => {
-      const q = Model.find(cond);
-      if (cols ) q.select(cols as any);
-      if (sort ) q.sort  (sort as any);
-      if (start) q.skip  (start);
-      if (limit) q.limit (limit);
-      return q;
-    };
+    if (mode === 'only-total') {
+      return this.find({ find: cond }).count().then(total => ({ total })) as unknown as SearchResult;
+    }
+
+    const buildQuery = () => this.find({ find: cond, cols, sort, start, limit }).all();
 
     // 先正常 search，最后调函数补充 refs（only-total 无 list 不需要）
     const withRefs = (promise: Promise<any>): Promise<any> =>
@@ -424,33 +476,29 @@ export class Cradle implements Crud {
         return result;
       });
 
-    if (mode === 'list-more') {
-      return withRefs(Promise.all([
-        buildQuery().exec(),
-        Model.findOne(cond).skip(start + limit).select('_id').lean().exec(),
-      ]).then(([list, more]) => ({ list, more: !!more }))) as unknown as SearchResult;
-    }
-
     if (mode === 'list-total') {
       return withRefs(Promise.all([
-        buildQuery().exec(),
-        Model.countDocuments(cond),
+        buildQuery(),
+        this.find({ find: cond }).count(),
       ]).then(([list, total]) => ({ list, total }))) as unknown as SearchResult;
     }
 
-    if (mode === 'only-total') {
-      return Model.countDocuments(cond).then(total => ({ total })) as unknown as SearchResult;
+    if (mode === 'list-more') {
+      return withRefs(Promise.all([
+        buildQuery(),
+        this.find({ find: cond, cols: { _id: 1 }, start: start + limit }).one(),
+      ]).then(([list, more]) => ({ list, more: !!more }))) as unknown as SearchResult;
     }
 
-    return withRefs(buildQuery().exec().then(list => ({ list }))) as unknown as SearchResult;
+    return withRefs(buildQuery().then(list => ({ list }))) as unknown as SearchResult;
   }
 
   statis(params: StatisParams, ctx: Context): StatisResult {
-    const { id, wd, find = {}, sels, cols, refs, tops = 10 } = params;
+    const { id, find = {}, sels, cols, refs, tops = 10 } = params;
     const Model = this.getModel();
     const sdel  = this.getSoftDeleteCond();
 
-    const baseCond: Record<string, any> = mixFinds(id, wd, find, sdel);
+    const baseCond: Record<string, any> = mixFinds(id, find, sdel);
 
     // sels 转 $in 查询（空数组视为没值，不生成任何条件）
     const selConds: Record<string, any> = {};
@@ -563,7 +611,6 @@ export class Cradle implements Crud {
   upsert(params: UpsertParams, _ctx: Context): UpsertResult {
     const { uks = ['_id'], items } = params;
     const  sdel = this.getSoftDeleteCond();
-    const Model = this.getModel();
 
     return (async (): Promise<UpsertResult> => {
       let   created = 0;
@@ -591,7 +638,7 @@ export class Cradle implements Crud {
           }
           const fullCond = sdel ? { ...cond, ...sdel } : cond;
 
-          const exist: any = await Model.findOne(fullCond).select('_id').lean().exec();
+          const exist: any = await this.find({ find: fullCond, cols: { _id: 1 } }).one();
 
           if (exist) {
             // 存在则更新：去掉 _id 避免修改不可变字段
@@ -907,24 +954,183 @@ export async function fillStatisRefs(
   return fillRefs(refPaths, refIds, ctx);
 }
 
+/** 是否为普通条件对象（排除数组、Date、RegExp、BSON 与类实例） */
+function isCondRecord(v: any): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) return false;
+  return !v._bsontype;
+}
+
+/** 校验顶层 $text 结构（字段是否存在留给 ES / OS 翻译层校验） */
+function validateTopText(spec: any): void {
+  if (!isCondRecord(spec)) {
+    throw new CrudError(
+      '"$text" expects an object like { $search, $path?, $boost?, $logic? }.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$text' },
+    );
+  }
+  const { $search, $path, $boost, $logic } = spec;
+  if (typeof $search !== 'string' || !$search.trim()) {
+    throw new CrudError(
+      '"$text.$search" expects a non-empty string.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$text' },
+    );
+  }
+  if ($path !== undefined) {
+    if (Array.isArray($path)) {
+      if (!$path.length || !$path.every((p: any) => typeof p === 'string' && p.trim())) {
+        throw new CrudError(
+          '"$text.$path" expects a non-empty string or a non-empty array of strings.',
+          CrudErrno.PARAMS_INVALID,
+          { operator: '$text' },
+        );
+      }
+    } else if (typeof $path !== 'string' || !$path.trim()) {
+      throw new CrudError(
+        '"$text.$path" expects a non-empty string or a non-empty array of strings.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$text' },
+      );
+    }
+  }
+  if ($boost !== undefined && (typeof $boost !== 'number' || !Number.isFinite($boost) || $boost < 0)) {
+    throw new CrudError(
+      '"$text.$boost" expects a non-negative number.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$text', value: $boost },
+    );
+  }
+  if ($logic !== undefined && $logic !== 'all' && $logic !== 'any') {
+    throw new CrudError(
+      '"$text.$logic" expects "all" or "any".',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$text', value: $logic },
+    );
+  }
+}
+
+/** 校验顶层 $vect 结构（字段是否存在、维度是否匹配留给 ES / OS 翻译层校验） */
+function validateTopVect(spec: any): void {
+  if (!isCondRecord(spec)) {
+    throw new CrudError(
+      '"$vect" expects an object like { $vector, $path?, $boost?, $limit?, $least? }.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$vect' },
+    );
+  }
+  for (const key of Object.keys(spec)) {
+    if (key !== '$vector' && key !== '$path' && key !== '$boost' && key !== '$limit' && key !== '$least') {
+      throw new CrudError(
+        `Unknown option "${key}" in "$vect".`,
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$vect', key },
+      );
+    }
+  }
+  const { $vector, $path, $boost, $limit, $least } = spec;
+  if (!Array.isArray($vector) || !$vector.length
+    || !$vector.every((v: any) => typeof v === 'number' && Number.isFinite(v))) {
+    throw new CrudError(
+      '"$vect.$vector" expects a non-empty number array.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$vect' },
+    );
+  }
+  if ($path !== undefined && (typeof $path !== 'string' || !$path.trim())) {
+    throw new CrudError(
+      '"$vect.$path" expects a non-empty string.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$vect', value: $path },
+    );
+  }
+  if ($boost !== undefined && (typeof $boost !== 'number' || !Number.isFinite($boost) || $boost < 0)) {
+    throw new CrudError(
+      '"$vect.$boost" expects a non-negative number.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$vect', value: $boost },
+    );
+  }
+  if ($limit !== undefined && (!Number.isInteger($limit) || $limit <= 0)) {
+    throw new CrudError(
+      '"$vect.$limit" expects a positive integer.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$vect', value: $limit },
+    );
+  }
+  if ($least !== undefined && (typeof $least !== 'number' || !Number.isFinite($least))) {
+    throw new CrudError(
+      '"$vect.$least" expects a number.',
+      CrudErrno.PARAMS_INVALID,
+      { operator: '$vect', value: $least },
+    );
+  }
+}
+
+/**
+ * 合并条件；顶层 $text / $vect 会被提取并提升到根层（其余普通条件照旧合并为单个或 $and）
+ * 最多各允许一个 $text / $vect；嵌套在普通条件里的特殊键不扫描，按普通字段条件交给下游翻译
+ */
 export function mixConds(
   ...conds: (Record<string, any> | undefined | null)[]
 ): Record<string, any> {
   const conditions: Record<string, any>[] = [];
+  let textSpec: any;
+  let vectSpec: any;
+
   for (const c of conds) {
-    if (c && Object.keys(c).length)
-      conditions.push(c);
+    if (!c || !Object.keys(c).length) continue;
+    const { $text, $vect, ...rest } = c as Record<string, any>;
+    if ($text !== undefined) {
+      if (textSpec !== undefined) {
+        throw new CrudError(
+          'Only one "$text" condition is supported per query.',
+          CrudErrno.PARAMS_INVALID,
+          { operator: '$text' },
+        );
+      }
+      validateTopText($text);
+      textSpec = $text;
+    }
+    if ($vect !== undefined) {
+      if (vectSpec !== undefined) {
+        throw new CrudError(
+          'Only one "$vect" condition is supported per query.',
+          CrudErrno.PARAMS_INVALID,
+          { operator: '$vect' },
+        );
+      }
+      validateTopVect($vect);
+      vectSpec = $vect;
+    }
+    if (Object.keys(rest).length) {
+      conditions.push(rest);
+    }
   }
-  if (conditions.length === 0)
-    return {};
-  if (conditions.length === 1)
-    return conditions[0];
-  return { $and : conditions };
+
+  const hasSpecial = textSpec !== undefined || vectSpec !== undefined;
+  if (!hasSpecial) {
+    if (conditions.length === 0) return {};
+    if (conditions.length === 1) return conditions[0];
+    return { $and: conditions };
+  }
+
+  const out: Record<string, any> = {};
+  if (textSpec !== undefined) out.$text = textSpec;
+  if (vectSpec !== undefined) out.$vect = vectSpec;
+  if (conditions.length === 1) {
+    for (const [k, v] of Object.entries(conditions[0])) out[k] = v;
+  } else if (conditions.length > 1) {
+    out.$and = conditions;
+  }
+  return out;
 }
 
+/** 合并 id 条件与其余条件（顶层 $text / $vect 由 mixConds 提取到根层） */
 export function mixFinds(
   id: undefined | string | string[],
-  wd: undefined | string | string[],
   ...conds: (Record<string, any> | undefined | null)[]
 ): Record<string, any> {
   const conditions: Record<string, any>[] = [];
@@ -937,22 +1143,12 @@ export function mixFinds(
       conditions.push({ _id: new mongoose.Types.ObjectId(ids[0]) });
     }
   }
-  if (wd) {
-    const wds = (Array.isArray(wd) ? wd.join(' ') : wd).trim();
-    if (wds) {
-      conditions.push({ $text: { $search: wds } });
-    }
-  }
   for (const c of conds) {
     if (c && Object.keys(c).length) {
       conditions.push(c);
     }
   }
-  if (conditions.length === 0)
-    return {};
-  if (conditions.length === 1)
-    return conditions[0];
-  return { $and : conditions };
+  return mixConds(...conditions);
 }
 
 /**
@@ -1120,7 +1316,7 @@ function firstOf(v: any): any {
  * 微调 Schema:
  * 1. softDelete: true 简写规范化为 { isDeleted: 'isDeleted', deletedAt: 'deletedAt', deleted: true, default: false }。
  * 2. 补充伪删除标记、伪删除时间字段（已自定义则跳过）。
- * 3. csAutoIndex: true 时（使用 CS 检索且未自行建索引），自动为全文字段建立 text 索引（default_language: 'none'）。
+ * 3. msAutoIndex: true 时（使用 MS 检索且未自行建索引），自动为全文字段建立 text 索引（default_language: 'none'）。
  */
 mongoose.plugin(function(schema: Schema): void {
   /*
@@ -1155,9 +1351,9 @@ mongoose.plugin(function(schema: Schema): void {
     schema.add({ [sdObj.deletedAt || 'deletedAt']: { type: Date   , writable: false, select: false, default: null } });
   }
 
-  // cs 检索：仅 csAutoIndex: true 时自动给全文字段建 text 索引；自定义索引则不开启，由使用方自行创建
-  if ((schema as any).get('csAutoIndex') === true) {
-    const csFullText = (schema as any).get('csFullText') as string | undefined;
-    schema.index({ [csFullText || '_text']: 'text' } as any, { default_language: 'none' } as any);
+  // ms 检索：仅 msAutoIndex: true 时自动给全文字段建 text 索引；自定义索引则不开启，由使用方自行创建
+  if ((schema as any).get('msAutoIndex') === true) {
+    const msFullText = (schema as any).get('msFullText') as string | undefined;
+    schema.index({ [msFullText || '_text']: 'text' } as any, { default_language: 'none' } as any);
   }
 });

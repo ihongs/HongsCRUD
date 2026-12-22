@@ -26,7 +26,7 @@ regRole('tester', ['test-status-refs']);
 /* ----------        P 查询进阶 / L 全文覆盖 / M 加字段 / T 增量水位 ---------- */
 
 const schemaF = new mongoose.Schema({
-  name  : { type: String, textable: true },                                // 入全文，wd 可搜
+  name  : { type: String, textable: true },                                // 入全文，$text 可搜
   status: { type: String, enum: ['draft', 'published'], countable: true,
             reference: { method: 'test-status-refs' } },
   role  : { type: String, enum: ['admin', 'user']     , countable: true },
@@ -58,7 +58,7 @@ const schemaZ = new mongoose.Schema({
 const schemaP = new mongoose.Schema({
   name  : { type: String, textable: true },                       // 入全文，主 keyword + .text 子字段
   note  : { type: String },                                       // 默认非 textable：入索引可 find，不并入全文
-  secret: { type: String, syncable: false },                      // 不入索引，find / sort / wd 均不可用
+  secret: { type: String, syncable: false },                      // 不入索引，find / sort / $text 均不可用
   hidden: { type: String, textable: true, select: false },        // 入索引入全文，默认不随文档返回
   status: { type: String, enum: ['draft', 'published'], countable: true },
   body  : { type: String, textable: true, analyzer: 'whitespace' },   // 字段级分词器，覆盖 esAnalyzer
@@ -190,7 +190,7 @@ async function main(): Promise<void> {
   assert('search find 标量数组元素 tags = red', await names(cf, { find: { tags: 'red' } }), ['alpha first', 'beta second']);
   assert('search find 扁平子文档 extras.k = q', await names(cf, { find: { 'extras.k': 'q' } }), ['beta second', 'gamma third']);
   assert('search find age >= 30', await names(cf, { find: { age: { $gte: 30 } } }), ['beta second', 'gamma third']);
-  assert('search wd 命中全文合并字段', await names(cf, { wd: 'alpha' }), ['alpha first']);
+  assert('search $text 命中全文合并字段', await names(cf, { find: { $text: { $search: 'alpha' } } }), ['alpha first']);
 
   const c1 = await statis(cf, { });
   assert('statis total = 3', c1.total, 3);
@@ -249,7 +249,7 @@ async function main(): Promise<void> {
   // nested 归组是元素级联动：同一 work 元素须同时满足两条件
   assert('search 同元素 tag = x 且 qty = 5 -> job one', await names(cn, { find: { 'works.tag': 'x', 'works.qty': 5 } }), ['job one']);
   assert('search 无同元素满足 tag = y 且 qty = 5 -> 空', await names(cn, { find: { 'works.tag': 'y', 'works.qty': 5 } }), [ ]);
-  assert('search wd 命中', await names(cn, { wd: 'three' }), ['job three']);
+  assert('search $text 命中', await names(cn, { find: { $text: { $search: 'three' } } }), ['job three']);
 
   const c4 = await statis(cn, { });
   assert('statis total = 3', c4.total, 3);
@@ -395,14 +395,14 @@ async function main(): Promise<void> {
 
   assert('find syncable:false 字段抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { secret: 'x' } }, CTX as any)), -32602);
   assert('sort syncable:false 字段抛 PARAMS_INVALID', await errnoOf(() => cp.search({ sort: { secret: 1 } }, CTX as any)), -32602);
-  assert('wd 搜不到 syncable:false 的内容', await names(cp, { wd: 'topsecret' }), [ ]);
-  assert('wd 搜不到非 textable 的内容', await names(cp, { wd: 'zebra' }), [ ]);
+  assert('$text 搜不到 syncable:false 的内容', await names(cp, { find: { $text: { $search: 'topsecret' } } }), [ ]);
+  assert('$text 搜不到非 textable 的内容', await names(cp, { find: { $text: { $search: 'zebra' } } }), [ ]);
   assert('非 textable 仍可 find 精确查', await names(cp, { find: { note: 'zebra coffee' } }), ['paper one']);
-  assert('wd 命中 nested 子文档内文本', await names(cp, { wd: 'deep' }), ['paper one']);
-  assert('wd 命中普通 text 字段', await names(cp, { wd: 'paper' }), ['paper one']);
+  assert('$text 命中 nested 子文档内文本', await names(cp, { find: { $text: { $search: 'deep' } } }), ['paper one']);
+  assert('$text 命中普通 text 字段', await names(cp, { find: { $text: { $search: 'paper' } } }), ['paper one']);
 
   // termsize 只改 mapping，查询侧不做判断：0 的字段等值静默不命中，-1 的超长串照常精确匹配
-  assert('termsize:0 的字段照常入全文', await names(cp, { wd: 'cities' }), ['paper one']);
+  assert('termsize:0 的字段照常入全文', await names(cp, { find: { $text: { $search: 'cities' } } }), ['paper one']);
   assert('termsize:0 的字段等值静默不命中', await names(cp, { find: { essay: 'tale of two cities' } }), [ ]);
   assert('termsize:-1 的超长串（300 字符）仍可精确匹配', await names(cp, { find: { story: 'y'.repeat(300) } }), ['paper one']);
 
@@ -420,9 +420,21 @@ async function main(): Promise<void> {
   await refresh(cp);
   assert('$search 单字段分词命中', await names(cp, { find: { body: { $search: 'hello world' } } }), ['body two']);
   assert('$search 默认 or 任一命中', await names(cp, { find: { body: { $search: 'hello missing' } } }), ['body two']);
-  assert('$searchLogic all 缺词不命中', await names(cp, { find: { body: { $search: 'hello missing', $searchLogic: 'all' } } }), [ ]);
-  assert('$searchLogic any 任一命中', await names(cp, { find: { body: { $search: 'hello missing', $searchLogic: 'any' } } }), ['body two']);
+  assert('$searchLogic 旧写法已取消抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { body: { $search: 'hello', $searchLogic: 'all' } } }, CTX as any)), -32602);
+  assert('$searchBoost 旧写法已取消抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { body: { $search: 'hello', $searchBoost: 2 } } }, CTX as any)), -32602);
+  assert('$search 对象形式命中', await names(cp, { find: { body: { $search: { query: 'hello world', logic: 'all' } } } }), ['body two']);
+  assert('$search 对象 logic all 缺词不命中', await names(cp, { find: { body: { $search: { query: 'hello missing', logic: 'all' } } } }), [ ]);
+  assert('$search 对象 logic any + boost 任一命中', await names(cp, { find: { body: { $search: { query: 'hello missing', logic: 'any', boost: 2 } } } }), ['body two']);
+  assert('$search 对象 query 非字符串抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { body: { $search: { query: 1 } } } }, CTX as any)), -32602);
   assert('$search 非 text 字段抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { status: { $search: 'x' } } }, CTX as any)), -32602);
+
+  // 顶层 $text：$path / $logic / $boost / 兼容 mongo $text；字段级 $vector 已移除
+  assert('$text 显式 $path + $logic all 命中', await names(cp, { find: { $text: { $search: 'hello world', $path: ['body'], $logic: 'all' } } }), ['body two']);
+  assert('$text 显式 $path 缺词不命中', await names(cp, { find: { $text: { $search: 'hello missing', $path: 'body', $logic: 'all' } } }), [ ]);
+  assert('$text 多 $path 默认 or 命中', await names(cp, { find: { $text: { $search: 'paper hello', $path: ['name', 'body'], $boost: 2 } } }), ['body two', 'paper one']);
+  assert('$text 非 textable $path 抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { $text: { $search: 'x', $path: 'note' } } }, CTX as any)), -32602);
+  assert('$text 非顶层抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { $and: [{ $text: { $search: 'x' } }] } }, CTX as any)), -32602);
+  assert('字段级 $vector 已移除抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { body: { $vector: { query: [1, 2, 3] } } } }, CTX as any)), -32602);
 
   // 有 select:false 可同步字段时 set 降级 syncFind 回查（含 +field 补偿），改后新值可查
   await (cp.set(String(p8._id), { note: 'zebra tea' }) as unknown as Promise<[any, number]>);
@@ -437,12 +449,12 @@ async function main(): Promise<void> {
 
   await (cplain.add({ name: 'labeled one', status: 'draft' }) as unknown as Promise<[any, string]>);
   await refresh(cplain);
-  assert('默认全文无标签：wd TAGDRAFT 不命中', await names(cplain, { wd: 'TAGDRAFT' }), [ ]);
+  assert('默认全文无标签：$text TAGDRAFT 不命中', await names(cplain, { find: { $text: { $search: 'TAGDRAFT' } } }), [ ]);
 
   const cl = new LabeledChaser(schemaL, ML, es);
   await cl.syncFind(undefined, { refresh: 'wait_for' });   // 只重同步文档，不重建索引
-  assert('覆盖后 wd 命中追加的标签', await names(cl, { wd: 'TAGDRAFT' }), ['labeled one']);
-  assert('覆盖后原文照常命中', await names(cl, { wd: 'labeled' }), ['labeled one']);
+  assert('覆盖后 $text 命中追加的标签', await names(cl, { find: { $text: { $search: 'TAGDRAFT' } } }), ['labeled one']);
+  assert('覆盖后原文照常命中', await names(cl, { find: { $text: { $search: 'labeled' } } }), ['labeled one']);
 
   /* ---------- 10) 任务 13：pushMapping 增量推送与 dynamic:'strict' ---------- */
   console.log('\n--- 10) pushMapping 增量推送与 dynamic:strict ---');
@@ -548,6 +560,40 @@ async function main(): Promise<void> {
   const c11 = await statis(ct, { });
   assert('重建后 statis.total', c11.total, 4);
   assert('重建后 statis.status', hitMap(c11.hits.status), { on: 2, off: 2 });
+
+  /* ---------- 12) 顶层 $vect：多个向量字段 / 默认 path / 预过滤 / 校验 ---------- */
+  console.log('\n--- 12) 顶层 $vect ---');
+  const schemaV = new mongoose.Schema({
+    name     : { type: String, textable: true },
+    status   : { type: String },
+    embedding: { type: [Number], vector: { dims: 3, similarity: 'cosine' } },
+    image    : { type: [Number], vector: { dims: 3, similarity: 'cosine' } },
+  }, { collection: 'testChaserV', esIndex: 'hongs-test-chaser-v' } as any);
+  const MV = mongoose.model('TestChaserV', schemaV);
+  const cv = new Chaser(schemaV, MV, es);
+  await MV.deleteMany({ });
+  await cv.initIndex();
+  await (cv.add({ name: 'v alpha', status: 'on' , embedding: [1, 0, 0], image: [0, 1, 0] }) as unknown as Promise<[any, string]>);
+  await (cv.add({ name: 'v beta' , status: 'on' , embedding: [0, 1, 0], image: [0.8, 0.6, 0] }) as unknown as Promise<[any, string]>);
+  await (cv.add({ name: 'v gamma', status: 'off', embedding: [0.7, 0.7, 0], image: [0, 0, 1] }) as unknown as Promise<[any, string]>);
+  await refresh(cv);
+  const vecNames = async (params: any): Promise<string[]> =>
+    ((await cv.search({ limit: 10, ...params }, CTX as any)).list ?? []).map((d: any) => String(d.name));
+
+  assert('$vect 默认 path 取首个向量字段并按相似度排序', await vecNames({ find: { $vect: { $vector: [1, 0, 0], $limit: 2 } } }), ['v alpha', 'v gamma']);
+  assert('$vect 指定 $path=image', await vecNames({ find: { $vect: { $path: 'image', $vector: [0, 1, 0], $limit: 2 } } }), ['v alpha', 'v beta']);
+  assert('$vect + 普通过滤预过滤', await vecNames({ find: { $vect: { $vector: [1, 0, 0], $limit: 1 }, status: 'off' } }), ['v gamma']);
+  assert('$vect + $text + 普通过滤', await vecNames({ find: { $text: { $search: 'v alpha', $logic: 'all' }, $vect: { $vector: [0, 1, 0], $limit: 3 }, status: 'on' } }), ['v alpha']);
+  assert('$vect + $text 并存时均参与打分', ((await cv.search({
+    find: { $text: { $search: 'v', $boost: 10 }, $vect: { $vector: [1, 0, 0], $limit: 3, $boost: 1 } },
+  }, CTX as any)).list?.[0] as any)?.name, 'v alpha');
+  assert('$vect statis 抛 PARAMS_INVALID', await errnoOf(() => cv.statis({ find: { $vect: { $vector: [1, 0, 0] } } } as any, CTX as any)), -32602);
+  assert('嵌套 $vect 抛 PARAMS_INVALID', await errnoOf(() => cv.search({ find: { $and: [{ $vect: { $vector: [1, 0, 0] } }] } }, CTX as any)), -32602);
+  assert('$vect 维度不符抛 PARAMS_INVALID', await errnoOf(() => cv.search({ find: { $vect: { $vector: [1, 0] } } }, CTX as any)), -32602);
+  assert('$vect 默认 path 无向量字段抛 PARAMS_INVALID', await errnoOf(() => cp.search({ find: { $vect: { $vector: [1, 0, 0] } } }, CTX as any)), -32602);
+
+  await cv.dropIndex();
+  await MV.collection.drop().catch(() => {});
 
   /* ---------- 收尾 ---------- */
   await Promise.all([ cf, cn, cs, cz, cp, cplain, cm2, ct ].map(c => c.dropIndex()));

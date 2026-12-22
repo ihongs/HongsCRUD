@@ -6,12 +6,13 @@
 // find 到 DSL 的翻译见 2.1（nested 归组见 1.3），
 // search / statis 检索见 3 / 4 节（文档结构与回表见 2.2），
 // 同步见 5 节。
+// 向量检索：顶层 $vect 走 query DSL 的 knn 子句，要求 ES 9+；非向量查询生成的 DSL 保持与 ES 8 兼容。
 
 import type { Schema, Model } from 'mongoose';
 import type { Client } from '@elastic/elasticsearch';
-import type { SyncOpts, SyncFindOpts, SyncCullOpts, SyncStat, EsOpts, EsLeaf, EsCond } from './types';
-import type { FindSpec, SortSpec, ColsSpec, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
-import { Cradle, CrudError, CrudErrno, mixFinds, fillSearchRefs, fillStatisRefs } from '../index';
+import type { SyncOpts, SyncFindOpts, SyncCullOpts, SyncStat, EsOpts, EsLeaf, EsCond, EsFind, SearchSpec } from './types';
+import type { FindSpec, SortSpec, ColsSpec, Find, FindParams, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
+import { Cradle, CrudError, CrudErrno, mixFinds, mixConds, fillSearchRefs, fillStatisRefs } from '../index';
 
 export * from './types';
 
@@ -27,6 +28,60 @@ export function setEsClient(client: Client): void {
 /** 读取全局默认 ES 客户端 */
 export function getEsClient(): Client | undefined {
   return ES_CLIENT.es;
+}
+
+/* ---------- FindChain ---------- */
+
+/** ES find 的执行封装：query 取 ES 结果并暂存，all / one / count 在该结果上处理 */
+class EsFindChain implements EsFind {
+  private _total?: boolean;
+  private _score?: ScoreMode;
+  private _query?: Promise<any>;
+
+  constructor(
+    private readonly _params: FindParams,
+    private readonly _exec: (params: FindParams, score?: ScoreMode, total?: boolean) => Promise<any>,
+    private readonly _docs: (hits: any[], cols?: ColsSpec) => Promise<any[]>,
+  ) {}
+
+  /** 绑定 track_total_hits，修改后已暂存的查询结果失效 */
+  total(total: boolean): this {
+    this._total = total;
+    this._query = undefined;
+    return this;
+  }
+
+  /** 设置打分模式，修改后已暂存的查询结果失效 */
+  score(mode: ScoreMode): this {
+    this._score = mode;
+    this._query = undefined;
+    return this;
+  }
+
+  /** 获取 ES 查询结果并暂存；同一查询重复调用返回同一结果 */
+  query(): Promise<any> {
+    if (!this._query) this._query = this._exec(this._params, this._score, this._total);
+    return this._query;
+  }
+
+  all(): Promise<any[]> {
+    return this.query()
+      .then(data => this._docs(data?.hits?.hits ?? [], this._params.cols));
+  }
+
+  one(): Promise<any> {
+    return this.query()
+      .then(data => this._docs((data?.hits?.hits ?? []).slice(0, 1), this._params.cols))
+      .then(list => list[0] ?? null);
+  }
+
+  count(): Promise<number> {
+    if (this._total !== true) {
+      this._total = true;
+      this._query = undefined;
+    }
+    return this.query().then(data => data?.hits?.total?.value ?? 0);
+  }
 }
 
 /* ---------- Chaser ---------- */
@@ -235,21 +290,29 @@ export class Chaser extends Cradle {
 
   /**
    * 把合并后的查询条件翻译为 ES query DSL（对照表见 2.1），供 search / statis 共用
-   * cond 为 mixFinds 的产物（id -> _id，wd -> $text，find 原样）；
-   * mode 为 0 时全部进 filter；1 / 2 时按子句上的 score 等级拆入 must
+   * cond 为 mixFinds / mixConds 的产物：顶层 $text / $vect 单独翻译，其余普通条件交给 collectAnd；
+   * mode 为 0 时普通条件进 filter；1 / 2 时按子句上的 score 等级拆入 must；
+   * 顶层 $text / $vect 须参与打分（存在时 mode 至少为 1）
    */
   getQuery(cond: FindSpec, mode: ScoreMode = 0): Record<string, any> {
     if (!Object.keys(cond).length) return { match_all: {} };
 
+    const { $text, $vect, ...rest } = cond;
+    if (($text !== undefined || $vect !== undefined) && mode === 0) mode = 1;
+
     const conds: EsCond[] = [];
-    this.collectAnd(conds, [cond], mode);
-    return this. wrapQuery (conds, mode);
+    if (Object.keys(rest).length) this.collectAnd(conds, [rest], mode);
+    if ($text !== undefined) this.textConds(conds, $text);
+    if ($vect !== undefined) this.vectConds(conds, $vect);
+    return this.wrapQuery(conds, mode);
   }
 
   /**
    * 条件合成完整查询：
    * mode：0 全部进 filter；1 取 score 为 1 的搜索条件进 must；2 取 score 为 1 与 2 的搜索、正向条件进 must；
    * 同一 nested path 整组归类（组内任一命中则整组进 must）；其余进 filter。
+   * 含顶层 $vect 时，把过滤类子句折叠进 knn.filter 预过滤（k 在满足这些条件的文档中取近邻），
+   * 参与打分的 $text / 字段级 $search 仍留在 must 计分
    */
   protected wrapQuery(conds: EsCond[], mode: ScoreMode): Record<string, any> {
     if (mode === 0) {
@@ -272,10 +335,23 @@ export class Chaser extends Cradle {
       else plainConds.push(c);
     }
 
+    let filt = emitAnd(plainConds);
+    const knnAt = scoreConds.findIndex(c => isKnnCond(c.clause));
+    if (knnAt >= 0) {
+      const knnCond = scoreConds[knnAt];
+      const pre     = filt;
+      if (pre.length) {
+        scoreConds[knnAt] = {
+          ...knnCond,
+          clause: this.knnFiltered(knnCond.clause, { bool: { filter: pre } }),
+        };
+      }
+      filt = [];   // 过滤条件已进 knn.filter（knn 在 must，命中必满足过滤）
+    }
+
     const bool : Record<string, any> = {};
     const must = emitAnd(scoreConds);
     if (must.length) bool.must   = must;
-    const filt = emitAnd(plainConds);
     if (filt.length) bool.filter = filt;
     return Object.keys(bool).length ? { bool } : { match_all: {} };
   }
@@ -334,10 +410,6 @@ export class Chaser extends Cradle {
             : { bool: { must_not: [{ bool: { filter: clauses } }] } } });
           continue;
         }
-        if (key === '$text') {
-          this.wdConds (conds, val);
-          continue;
-        }
         if (key === '_id') {
           this.idConds (conds, val);
           continue;
@@ -377,6 +449,15 @@ export class Chaser extends Cradle {
         `Field "${field}" is not in the ES index (syncable: false or unmappable type).`,
         CrudErrno.PARAMS_INVALID,
         { field },
+      );
+    }
+
+    // 向量字段只能通过顶层 $vect 查询，不再支持字段级条件
+    if (leaf.kind === 'vector') {
+      throw new CrudError(
+        `Field "${field}" is a vector field, use top-level "$vect" to query it.`,
+        CrudErrno.PARAMS_INVALID,
+        { field, operator: '$vect' },
       );
     }
 
@@ -470,32 +551,38 @@ export class Chaser extends Cradle {
         case '$search': {
           // 对齐 mongo 的 $text.$search：字段级分词匹配（mongo 社区版无此能力，Chaser 独有）；
           // match 打 .text 子字段（termsize: 0 时主字段即 text）
-          if (!leaf.textable || typeof ov !== 'string' || !ov.trim()) {
+          // 支持两种写法：$search: 'text'，或 $search: { query, boost, logic }
+          const obj = isPlainObj(ov) ? (ov as SearchSpec) : undefined;
+          const text  = obj ? obj.query : ov;
+          const logic = obj ? obj.logic : undefined;
+          const boost = obj ? obj.boost : undefined;
+          if (!leaf.textable || typeof text !== 'string' || !text.trim()) {
             throw new CrudError(
-              `"$search" on "${field}" expects a non-empty string on textable fields.`,
+              `"$search" on "${field}" expects a non-empty string or { query } on textable fields.`,
               CrudErrno.PARAMS_INVALID,
               { field, operator: op },
             );
           }
-          const logic = value.$searchLogic;
-          const boost = value.$searchBoost;
-          // $searchLogic: all -> and，any -> or；暂只支持这两个值，其余报错，以后扩展
+          // logic: all -> and，any -> or；暂只支持这两个值，其余报错，以后扩展
           if (logic !== undefined && logic !== 'all' && logic !== 'any') {
             throw new CrudError(
-              `"$searchLogic" on "${field}" expects "all" or "any".`,
+              `"$search" logic on "${field}" expects "all" or "any".`,
               CrudErrno.PARAMS_INVALID,
-              { field, operator: '$searchLogic', value: logic },
+              { field, operator: op, value: logic },
             );
           }
-          const match = { query: ov, operator: logic === 'all' ? 'and' : 'or' } as any;
+          if (boost !== undefined && typeof boost !== 'number') {
+            throw new CrudError(
+              `"$search" boost on "${field}" expects a number.`,
+              CrudErrno.PARAMS_INVALID,
+              { field, operator: op, value: boost },
+            );
+          }
+          const match = { query: text, operator: logic === 'all' ? 'and' : 'or' } as any;
           if (boost !== undefined) match.boost = boost;
           push({ match: { [textName(leaf)]: match } }, 1);
           break;
         }
-        case '$searchBoost':
-        case '$searchLogic':
-          // 仅作 $search 的修饰项，由上面的 $search 读取，单独出现时不产生条件
-          break;
         default:
           throw new CrudError(
             `Operator "${op}" on "${field}" is not supported in ES translation.`,
@@ -589,26 +676,247 @@ export class Chaser extends Cradle {
   }
 
   /**
-   * mongo 的 $text 条件 -> ES match 合并字段（esFullText，与 wd 同口径、同分词）
-   * 可出现在任意层级、可有多个，各自按所处的 and / or / not 语境生效，不受 mongo 单条 $text 的限制
+   * 翻译顶层 $text：{ $search, $path?, $boost?, $logic? }
+   * 缺省 $path 走 esFullText 合并字段（与 mongo $text 同口径）；显式 $path 走指定 textable 字段的 match / multi_match
    */
-  protected wdConds(conds: EsCond[], value: any): void {
-    const text = isPlainObj(value) ? value.$search : undefined;
-    if (typeof text !== 'string' || !text.trim()) {
+  private textConds(conds: EsCond[], raw: any): void {
+    if (!isPlainObj(raw)) {
       throw new CrudError(
-        '"$text" expects { $search: non-empty string }.',
+        '"$text" expects an object like { $search, $path?, $boost?, $logic? }.',
         CrudErrno.PARAMS_INVALID,
         { operator: '$text' },
       );
     }
-    conds.push({ clause: { match: { [this._esOpts.esFullText]: text.trim() } }, score: 1 });
+    for (const key of Object.keys(raw)) {
+      if (key !== '$search' && key !== '$path' && key !== '$boost' && key !== '$logic') {
+        throw new CrudError(
+          `Unknown option "${key}" in "$text".`,
+          CrudErrno.PARAMS_INVALID,
+          { operator: '$text', key },
+        );
+      }
+    }
+    const { $search, $path, $boost, $logic } = raw;
+    if (typeof $search !== 'string' || !$search.trim()) {
+      throw new CrudError(
+        '"$text.$search" expects a non-empty string.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$text' },
+      );
+    }
+    if ($logic !== undefined && $logic !== 'all' && $logic !== 'any') {
+      throw new CrudError(
+        '"$text.$logic" expects "all" or "any".',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$text', value: $logic },
+      );
+    }
+    if ($boost !== undefined && (typeof $boost !== 'number' || !Number.isFinite($boost) || $boost < 0)) {
+      throw new CrudError(
+        '"$text.$boost" expects a non-negative number.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$text', value: $boost },
+      );
+    }
+
+    const query = $search.trim();
+    const operator = $logic === 'all' ? 'and' : 'or';
+    const boostPart = $boost !== undefined ? { boost: $boost } : {};
+
+    if ($path === undefined) {
+      conds.push({
+        clause: { match: { [this._esOpts.esFullText]: { query, operator, ...boostPart } } },
+        score : 1,
+      });
+      return;
+    }
+
+    const paths = Array.isArray($path) ? $path : [$path];
+    if (!paths.length || !paths.every((p: any) => typeof p === 'string' && p.trim())) {
+      throw new CrudError(
+        '"$text.$path" expects a non-empty string or a non-empty array of strings.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$text' },
+      );
+    }
+    const fields = paths.map((p: string) => {
+      const leaf = this._leaves.get(p);
+      if (!leaf) {
+        throw new CrudError(
+          `Field "${p}" is not in the ES index (syncable: false or unmappable type).`,
+          CrudErrno.PARAMS_INVALID,
+          { field: p, operator: '$text' },
+        );
+      }
+      if (!leaf.textable) {
+        throw new CrudError(
+          `Field "${p}" is not textable (set textable: true on String field).`,
+          CrudErrno.PARAMS_INVALID,
+          { field: p, operator: '$text' },
+        );
+      }
+      return { leaf, chain: this.nestedChain(p) };
+    });
+
+    if (fields.length === 1) {
+      const f = fields[0];
+      conds.push({
+        clause: { match: { [textName(f.leaf)]: { query, operator, ...boostPart } } },
+        chain : f.chain,
+        score : 1,
+      });
+      return;
+    }
+    if (fields.some(f => f.chain.length)) {
+      throw new CrudError(
+        '"$text.$path" with multiple fields does not support nested fields.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$text' },
+      );
+    }
+    conds.push({
+      clause: {
+        multi_match: {
+          query,
+          fields: fields.map(f => textName(f.leaf)),
+          operator,
+          ...boostPart,
+        },
+      },
+      score: 1,
+    });
+  }
+
+  /**
+   * 翻译顶层 $vect：{ $vector, $path?, $boost?, $limit?, $least? }
+   * ES 9+：query DSL 的 knn 子句；$path 缺省取 Schema 中首个向量字段，$limit 默认 10
+   */
+  private vectConds(conds: EsCond[], raw: any): void {
+    if (!isPlainObj(raw)) {
+      throw new CrudError(
+        '"$vect" expects an object like { $vector, $path?, $boost?, $limit?, $least? }.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$vect' },
+      );
+    }
+    for (const key of Object.keys(raw)) {
+      if (key !== '$vector' && key !== '$path' && key !== '$boost' && key !== '$limit' && key !== '$least') {
+        throw new CrudError(
+          `Unknown option "${key}" in "$vect".`,
+          CrudErrno.PARAMS_INVALID,
+          { operator: '$vect', key },
+        );
+      }
+    }
+    const { $vector, $path, $boost, $limit, $least } = raw;
+    if (!Array.isArray($vector) || !$vector.length
+      || !$vector.every((v: any) => typeof v === 'number' && Number.isFinite(v))) {
+      throw new CrudError(
+        '"$vect.$vector" expects a non-empty number array.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$vect' },
+      );
+    }
+    if ($boost !== undefined && (typeof $boost !== 'number' || !Number.isFinite($boost) || $boost < 0)) {
+      throw new CrudError(
+        '"$vect.$boost" expects a non-negative number.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$vect', value: $boost },
+      );
+    }
+    if ($limit !== undefined && (!Number.isInteger($limit) || $limit < 1)) {
+      throw new CrudError(
+        '"$vect.$limit" expects a positive integer.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$vect', value: $limit },
+      );
+    }
+    if ($least !== undefined && (typeof $least !== 'number' || !Number.isFinite($least))) {
+      throw new CrudError(
+        '"$vect.$least" expects a number.',
+        CrudErrno.PARAMS_INVALID,
+        { operator: '$vect', value: $least },
+      );
+    }
+
+    let field: string;
+    if ($path !== undefined) {
+      if (typeof $path !== 'string' || !$path.trim()) {
+        throw new CrudError(
+          '"$vect.$path" expects a non-empty string.',
+          CrudErrno.PARAMS_INVALID,
+          { operator: '$vect', value: $path },
+        );
+      }
+      field = $path;
+    } else {
+      const first = [...this._leaves.values()].find(l => l.kind === 'vector' && l.vector);
+      if (!first) {
+        throw new CrudError(
+          'No vector field found in the ES index; set vector: { dims, similarity } on a Number / [Number] field.',
+          CrudErrno.PARAMS_INVALID,
+          { operator: '$vect' },
+        );
+      }
+      field = first.name;
+    }
+
+    const leaf = this._leaves.get(field);
+    if (!leaf) {
+      throw new CrudError(
+        `Field "${field}" is not in the ES index (syncable: false or unmappable type).`,
+        CrudErrno.PARAMS_INVALID,
+        { field, operator: '$vect' },
+      );
+    }
+    if (leaf.kind !== 'vector' || !leaf.vector) {
+      throw new CrudError(
+        `Field "${field}" is not a vector field (set vector: { dims, similarity } on it).`,
+        CrudErrno.PARAMS_INVALID,
+        { field, operator: '$vect' },
+      );
+    }
+    const chain = this.nestedChain(field);
+    if (chain.length) {
+      throw new CrudError(
+        `"$vect" is not supported inside nested sub-documents (field "${field}").`,
+        CrudErrno.PARAMS_INVALID,
+        { field, operator: '$vect' },
+      );
+    }
+    if ($vector.length !== leaf.vector.dims) {
+      throw new CrudError(
+        `"$vect.$vector" on "${field}" expects ${leaf.vector.dims} dimensions, got ${$vector.length}.`,
+        CrudErrno.PARAMS_INVALID,
+        { field, operator: '$vect', dims: leaf.vector.dims, actual: $vector.length },
+      );
+    }
+
+    const limit = $limit !== undefined ? $limit : 10;
+    conds.push({
+      clause: {
+        knn: {
+          field,
+          query_vector: $vector,
+          k           : limit,
+          ...($boost !== undefined ? { boost: $boost } : {}),
+          ...($least !== undefined ? { similarity: $least } : {}),
+        },
+      },
+      score: 1,
+    });
+  }
+
+  /** 给 ES knn 子句附上 filter（预过滤），子句结构见 vectConds 的 $vect */
+  private knnFiltered(clause: Record<string, any>, filter: Record<string, any>): Record<string, any> {
+    return { knn: { ...(clause.knn as Record<string, any>), filter } };
   }
 
   /* ---------- 排序与取回 ---------- */
 
   /**
    * sort -> ES sort 数组：打 keyword 主视角（即本名，见 termName），nested 字段补 nested 与 mode（升 min / 降 max），见 1.3
-   * params 透传以便按参数动态排序（如坐标最近距离）
+   * params 透传以便按参数动态排序（如按距离排序的相对坐标）
    * protected 供子类接入（见 README 4.4）
    */
   protected getSort(sort: SortSpec, params: SearchParams): Record<string, any>[] {
@@ -618,6 +926,13 @@ export class Chaser extends Cradle {
       if (!leaf) {
         throw new CrudError(
           `Sort field "${name}" is not in the ES index (syncable: false or unmappable type).`,
+          CrudErrno.PARAMS_INVALID,
+          { name },
+        );
+      }
+      if (leaf.kind === 'vector') {
+        throw new CrudError(
+          `Sort field "${name}" is a vector field and cannot be sorted.`,
           CrudErrno.PARAMS_INVALID,
           { name },
         );
@@ -647,10 +962,7 @@ export class Chaser extends Cradle {
       _id: { $in: hits.map(h => h._id) },
       ...this.getSoftDeleteCond(),
     };
-    const find = this.getModel().find(cond);
-    if  ( cols ) find.select( cols as any );
-
-    const docs = await find.exec();
+    const docs = await this.rawFind({ find: cond, cols }).all();
     const byId = new Map(docs.map(d => [String(d._id), d] as [string, any]));
     const out : any[] = [];
     for (const h of hits) {
@@ -666,39 +978,101 @@ export class Chaser extends Cradle {
 
   /* ---------- 覆盖：读走 ES（见 3 / 4 节） ---------- */
 
-  /** 直查 mongo：透传 Cradle.search 原实现，绕过 ES，供兜底或与索引比对用 */
-  rawSearch(params: SearchParams, ctx: Context): SearchResult {
-    return super.search(params, ctx);
+  /** 直查 mongo：返回 mongo 原生 find 执行对象，绕过 ES，供兜底或与索引比对用 */
+  rawFind(params: FindParams = {}): Find {
+    return super.find(params);
   }
 
-  /** 直查 mongo：透传 Cradle.statis 原实现，绕过 ES，供兜底或与索引比对用 */
-  rawStatis(params: StatisParams, ctx: Context): StatisResult {
-    return super.statis(params, ctx);
+  /**
+   * 按条件构造查询（find 接口，promise 风格）
+   * 忽略 id 等无关字段，可直接传入 SearchParams 等 params 对象；
+   * ES 相关开关通过 total() / score() 额外函数传递，条件 / 排序 / 分页 / 计数交 ES 执行，
+   * all / one 命中 id 回 mongo 取完整文档（与 search 一致），cols 交 mongo 投影
+   */
+  find(params: FindParams = {}): EsFind {
+    return new EsFindChain(
+      params,
+      (p, score, total) => this.query(p, score, total),
+      (hits, cols) => this.getDocs(hits, cols, false),
+    );
+  }
+
+  /** ES 查询执行：按参数查 ES 并返回结果 */
+  async query(params: FindParams, score: ScoreMode = 0, total: boolean = false): Promise<any> {
+    await this.makeIndex();
+    const cond  = mixConds(params.find || {});
+    const query = this.getQuery(cond, score);
+    const hasVector = cond.$vect !== undefined;
+
+    const start = params.start !== undefined ? params.start : 0;
+    if (!Number.isInteger(start) || start < 0) {
+      throw new CrudError(
+        `start ${start} is invalid`,
+        CrudErrno.PARAMS_INVALID,
+        { start },
+      );
+    }
+    const limit = params.limit || 0;
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw new CrudError(
+        `limit ${limit} is invalid`,
+        CrudErrno.PARAMS_INVALID,
+        { limit },
+      );
+    }
+
+    // from + size 不得超过 max_result_window（默认 10000），与 search 一致
+    const window = 10000;
+    const size   = limit || window - start;
+    if (start + size > window) {
+      throw new CrudError(
+        `start + limit ${start + size} exceeds max_result_window ${window}`,
+        CrudErrno.PARAMS_INVALID,
+        { start, limit, window },
+      );
+    }
+
+    const body: Record<string, any> = {
+      query,
+      size ,
+      from : start,
+      _source: false,
+      track_total_hits: !!total,
+    };
+    if (params.sort && Object.keys(params.sort).length) {
+      const { _score, ...others } = params.sort as Record<string, any>;
+      const restSort = Object.keys(others).length ? this.getSort(others as SortSpec, params) : [];
+      body.sort = _score !== undefined
+        ? [{ _score: { order: _score === 1 ? 'asc' : 'desc' } }, ...restSort]
+        : restSort;
+    } else if (hasVector) {
+      body.sort = [{ _score: { order: 'desc' } }];
+    }
+
+    return (await this.getClient().search({ index: this.getIndex(), ...body } as any)) as any;
   }
 
   /**
    * 检索入口：条件 / 排序 / 分页 / 计数一概由 ES 完成，_source: false 只取 _id 与 _score，
    * 命中 id 一律回 mongo 取完整文档并按 ES 顺序重排（见 2.2），cols 交 mongo 投影；
-   * score 为 'search'（仅搜索条件打分）或 'filter'（搜索条件与正向条件均参与打分）时启用打分：打分子句进 must，
-   * 默认按 _score 倒序，传了 sort 则 _score 为第一排序键，结果回填 _score；
-   * 不传 score 时全部条件进 filter、不计分；
-   * 只有 id 没有 wd / find 时是纯取详情，无过滤无打分，分流 rawSearch 直查 mongo
+   * score 为 'search'（仅搜索条件打分）或 'filter'（搜索条件与正向条件均参与打分）时启用打分：打分子句进 must；
+   * 顶层 $text / $vect 存在时总是参与打分（按默认打分模式处理）；
+   * 启用打分后默认按 _score 倒序，传了 sort 则 _score 为第一排序键，结果回填 _score；
+   * 不传 score 且无 $text / $vect 时全部条件进 filter、不计分
    */
   async search(params: SearchParams, ctx: Context): Promise<SearchResult> {
-    const { id, wd, mode, find, sort, cols, refs, start = 0 } = params;
-
-    // 只有 id 且无 wd / find：ES 帮不上忙还多一趟回表，直查 mongo
-    if (id && !wd && (!find || !Object.keys(find).length)) {
-      return this.rawSearch(params, ctx) as unknown as Promise<SearchResult>;
-    }
+    const { id, mode, find, sort, cols, refs, start = 0 } = params;
 
     await this.makeIndex();
 
     const scoreMode : ScoreMode = params.score === 'search' ? 1
                                 : params.score === 'filter' ? 2
                                 :   0;
-    const scoreOpen = scoreMode !== 0;
-    const query = this.getQuery(mixFinds(id, wd, find), scoreMode);
+    const cond = mixFinds(id, find);
+    const hasVector = cond.$vect !== undefined;
+    const hasText   = cond.$text !== undefined;
+    const effectiveScore: ScoreMode = scoreMode === 0 && (hasVector || hasText) ? 1 : scoreMode;
+    const scoreOpen = effectiveScore !== 0;
 
     // 0 不限（limitMax = 0 时），默认 limitDef，受 limitMax 约束：语义与报错沿用 Cradle.search
     const opts  = (this.getSchema() as any).options || {};
@@ -724,28 +1098,33 @@ export class Chaser extends Cradle {
       );
     }
 
-    const body: Record<string, any> = {
-      query,
-      from : start,
-      size : mode === 'list-more' ? size + 1 : size,   // 多取一条判断 more
-      _source: false,
-    };
+    let sortSpec: SortSpec | undefined;
     if (scoreOpen) {
-      // 有 sort 时 _score 作为第一排序键；sort 里显式写 _score 时取其方向（默认倒序）
-      const { _score: dir, ...rest } = (sort || {}) as Record<string, any>;
-      const restSort = Object.keys(rest).length ? this.getSort(rest, params) : [];
-      body.sort = [{ _score: { order: dir === 1 ? 'asc' : 'desc' } }, ...restSort];
+      if (hasVector) {
+        // 向量查询：显式 sort 优先；未传 sort 时按 _score（相似度）倒序
+        sortSpec = (sort ? sort : { _score: -1 }) as SortSpec;
+      } else {
+        // 有 sort 时 _score 作为第一排序键；sort 里显式写 _score 时取其方向（默认倒序）
+        const { _score: dir, ...others } = (sort || {}) as Record<string, any>;
+        sortSpec = { _score: dir === 1 ? 1 : -1, ...others } as SortSpec;
+      }
     } else if (sort) {
-      body.sort = this.getSort(sort, params);
-    }
-    // 需要 total 的模式强制精确计数
-    if (mode === 'list-total' || mode === 'only-total') {
-      body.track_total_hits = true ;
-    } else {
-      body.track_total_hits = false;
+      sortSpec = sort;
     }
 
-    const res  = (await this.getClient().search({ index: this.getIndex(), ...body } as any)) as any;
+    // 与 Cradle.search 一样通过 find 执行 ES 查询；total / score 通过额外函数传递
+    const chain = this.find({
+      ...params,
+      find : cond,
+      cols : cols,
+      sort : sortSpec,
+      start,
+      limit: mode === 'list-more' ? size + 1 : size,   // 多取一条判断 more
+    })
+      .total(mode === 'list-total' || mode === 'only-total')
+      .score(effectiveScore);
+
+    const res  = await chain.query();
     const tot  = res.hits?.total;  // { value, relation }
     const hits = res.hits?.hits ?? [];
 
@@ -781,7 +1160,7 @@ export class Chaser extends Cradle {
   }
 
   /**
-   * 分面统计（见 4 节）：一次请求完成全部字段统计--query 只含 find + id + wd（不含 sels），
+   * 分面统计（见 4 节）：一次请求完成全部字段统计--query 只含 find + id（不含 sels），
    * 每个统计字段一个 filter 聚合（条件为除自身外的 sels）内嵌 terms 子聚合，nested 字段再套
    * nested + reverse_nested（同 path 的 sels 下移到 nested 内部，见 1.3）取父文档数，
    * total 用应用全部 sels 的额外 filter 聚合的 doc_count（精确值，与 hits 无关）
@@ -790,8 +1169,16 @@ export class Chaser extends Cradle {
     return (async (): Promise<StatisResult> => {
       await this.makeIndex();
 
-      const { id, wd, find, sels, cols, refs, tops = 10 } = params;
-      const query = this.getQuery(mixFinds(id, wd, find));   // 不含 sels，各聚合自行叠加，见 4 节
+      const { id, find, sels, cols, refs, tops = 10 } = params;
+      const cond  = mixFinds(id, find);
+      if (cond.$vect !== undefined) {
+        throw new CrudError(
+          '"$vect" is not supported in statis().',
+          CrudErrno.PARAMS_INVALID,
+          { operator: '$vect' },
+        );
+      }
+      const query = this.getQuery(cond);   // 不含 sels，各聚合自行叠加，见 4 节
 
       // sels -> 条件（空数组视为没选，不生成条件），联动语义与 Cradle.statis 一致
       const selConds: Record<string, EsCond[]> = {};
@@ -818,7 +1205,7 @@ export class Chaser extends Cradle {
         return 0;
       };
 
-      // 总数：应用 find + id + wd + 全部 sels；无 sels 时 match_all 即 query 命中数
+      // 总数：应用 find + id + 全部 sels；无 sels 时 match_all 即 query 命中数
       const totalConds  = Object.values(selConds).flat();
       const totalFilter = totalConds.length ? { bool: { filter: emitAnd(totalConds) } } : { match_all: {} };
       const aggs: Record<string, any> = { __total: { filter: totalFilter } };
@@ -1203,6 +1590,46 @@ function getLeaf(
   instance: string,
   esAnalyzer?: string,
 ): EsLeaf | undefined {
+  // 向量字段：Number / [Number]，映射为 dense_vector，不支持全文与统计
+  if (opts.vector !== undefined) {
+    if (instance !== 'Number') {
+      throw new CrudError(
+        `Field "${name}" must be Number to use vector, got ${instance}.`,
+        CrudErrno.INTERNEL_ERROR,
+        { field: name },
+      );
+    }
+    const v = opts.vector;
+    if (!isPlainObj(v) || !Number.isInteger((v as any).dims) || (v as any).dims < 1) {
+      throw new CrudError(
+        `Field "${name}" vector.dims must be a positive integer.`,
+        CrudErrno.INTERNEL_ERROR,
+        { field: name },
+      );
+    }
+    const sim = (v as any).similarity;
+    if (sim !== undefined && sim !== 'cosine' && sim !== 'l2' && sim !== 'dot') {
+      throw new CrudError(
+        `Field "${name}" vector.similarity expects "cosine", "l2" or "dot".`,
+        CrudErrno.INTERNEL_ERROR,
+        { field: name },
+      );
+    }
+    if (opts.countable) {
+      throw new CrudError(
+        `Field "${name}" is countable but vector, remove one of them.`,
+        CrudErrno.INTERNEL_ERROR,
+        { field: name },
+      );
+    }
+    return {
+      name,
+      kind     : 'vector',
+      vector   : { dims: (v as any).dims, similarity: sim || 'cosine' },
+      textable : false,
+      countable: false,
+    };
+  }
   let kind: EsLeaf['kind'];
   switch (instance) {
     case 'String'    : kind = 'keyword'; break;   // String 主类型 keyword，textable 附 .text 子字段，见 leafMapping
@@ -1287,7 +1714,7 @@ function leafMapping(leaf: EsLeaf): Record<string, any> {
       return { type: 'text', ...(leaf.analyzer ? { analyzer: leaf.analyzer } : {}) };
     case 'keyword': {
       // String / ObjectId 主类型 keyword（term 视角：等值 / 排序 / 聚合）；textable 附 .text 子字段（分词
-      // 视角：wd / $search）；termsize 控制 ignore_above（见 1.1）：默认 256（超过的长串不进 keyword，
+      // 视角：$text / $search）；termsize 控制 ignore_above（见 1.1）：默认 256（超过的长串不进 keyword，
       // 等值匹配本就不可靠），-1 不限，仅 textable 生效
       const size = leaf.termsize ?? 256;
       return {
@@ -1299,6 +1726,15 @@ function leafMapping(leaf: EsLeaf): Record<string, any> {
     case 'double' : return { type: 'double' };
     case 'boolean': return { type: 'boolean' };
     case 'date'   : return { type: 'date' };
+    case 'vector': {
+      const sim = leaf.vector?.similarity || 'cosine';
+      return {
+        type: 'dense_vector',
+        dims: leaf.vector?.dims,
+        index: true,
+        similarity: sim === 'l2' ? 'l2_norm' : sim === 'dot' ? 'dot_product' : 'cosine',
+      };
+    }
   }
 }
 
@@ -1413,6 +1849,11 @@ function termName(leaf: EsLeaf): string {
  */
 function textName(leaf: EsLeaf): string {
   return leaf.kind === 'text' ? leaf.name : leaf.name + '.text';
+}
+
+/** 是否向量 knn 子句（$vect 翻译产物，子句顶层 key 为 knn） */
+function isKnnCond(clause: Record<string, any>): boolean {
+  return !!clause && Object.prototype.hasOwnProperty.call(clause, 'knn');
 }
 
 /**

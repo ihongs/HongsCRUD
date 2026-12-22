@@ -1,6 +1,6 @@
 {
   "name": "hongs-crud",
-  "version": "0.2.10",
+  "version": "0.3.0",
   "description": "Hong's CRUD library",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -9,13 +9,17 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./cs": {
-      "types": "./dist/cs/index.d.ts",
-      "default": "./dist/cs/index.js"
+    "./ms": {
+      "types": "./dist/ms/index.d.ts",
+      "default": "./dist/ms/index.js"
     },
     "./es": {
       "types": "./dist/es/index.d.ts",
       "default": "./dist/es/index.js"
+    },
+    "./os": {
+      "types": "./dist/os/index.d.ts",
+      "default": "./dist/os/index.js"
     },
     "./kv": {
       "types": "./dist/kv/index.d.ts",
@@ -32,11 +36,14 @@
   },
   "typesVersions": {
     "*": {
-      "cs": [
-        "dist/cs/index.d.ts"
+      "ms": [
+        "dist/ms/index.d.ts"
       ],
       "es": [
         "dist/es/index.d.ts"
+      ],
+      "os": [
+        "dist/os/index.d.ts"
       ],
       "kv": [
         "dist/kv/index.d.ts"
@@ -56,19 +63,24 @@
     "build": "tsc",
     "check": "tsc --noEmit",
     "test:crud": "tsc -p tsconfig.test.json && node dist-test/test/crud.js",
-    "test:cs": "tsc -p tsconfig.test.json && node dist-test/test/cs.js",
+    "test:ms": "tsc -p tsconfig.test.json && node dist-test/test/ms.js",
     "test:es": "tsc -p tsconfig.test.json && node dist-test/test/es.js",
+    "test:os": "tsc -p tsconfig.test.json && node dist-test/test/os.js",
     "test:kv": "tsc -p tsconfig.test.json && node dist-test/test/kv.js",
     "test:kv:mongo": "tsc -p tsconfig.test.json && node dist-test/test/kv-mongo.js",
     "test:kv:redis": "tsc -p tsconfig.test.json && node dist-test/test/kv-redis.js"
   },
   "peerDependencies": {
-    "@elastic/elasticsearch": "^8.0.0",
+    "@opensearch-project/opensearch": "^3.0.0",
+    "@elastic/elasticsearch": "^8.0.0 || ^9.0.0",
     "@node-rs/jieba": "^2.0.0",
     "mongoose": "^7.0.0 || ^8.0.0",
     "redis": "^4.0.0"
   },
   "peerDependenciesMeta": {
+    "@opensearch-project/opensearch": {
+      "optional": true
+    },
     "@elastic/elasticsearch": {
       "optional": true
     },
@@ -80,6 +92,7 @@
     }
   },
   "devDependencies": {
+    "@opensearch-project/opensearch": "^3.0.0",
     "@elastic/elasticsearch": "^8.0.0",
     "@types/node": "^20.0.0",
     "typescript": "^5.0.0",

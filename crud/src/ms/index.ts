@@ -1,30 +1,30 @@
 // 文档：轻量全文检索组件（MongoDB text 索引 + 分词字段）
-// 不依赖外部搜索引擎，把分词结果落到集合内的全文字段（默认 _text），查询时用相同分词器处理 wd 参数。
+// 不依赖外部搜索引擎，把分词结果落到集合内的全文字段（默认 _text），查询时用相同分词器处理顶层 $text。
 
 import type { Schema, Model } from 'mongoose';
-import type { CsSegmenter, CsSchemaOpts, CsOpts } from './types';
-import type { SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
+import type { MsSegmenter, MsSchemaOpts, MsOpts } from './types';
+import type { FindSpec, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
 import { Cradle, CrudError, CrudErrno } from '../index';
 
 export * from './types';
 
 export class Chaser extends Cradle {
-  private readonly _csOpts: CsOpts;
+  private readonly _msOpts: MsOpts;
   private readonly _textable: Set<string>;
   private readonly _textableUnselected: Set<string>;
 
   /**
    * 构造期只做 Schema 推导与配置校验，不触达数据库。
-   * - csSegmenter 可选，默认 intlSegmenter；text 索引由 csAutoIndex: true 触发全局 mongoose 插件建立，自行建索引则不开启
+   * - msSegmenter 可选，默认 intlSegmenter；text 索引由 msAutoIndex: true 触发全局 mongoose 插件建立，自行建索引则不开启
    * - 收集 textable: true 的 String 字段
    * - 自动补搜索字段（不存在时）
    * - 自动补打分字段（不存在时）
    */
   constructor(schema: Schema, model?: Model<any>) {
-    const sopts = (((schema as any).options || {}) as CsSchemaOpts);
-    const segmenter = sopts.csSegmenter || intlSegmenter;
-    const fullText = sopts.csFullText || '_text' ;
-    const scoreKey = sopts.csScoreKey || '_score';
+    const sopts = (((schema as any).options || {}) as MsSchemaOpts);
+    const segmenter = sopts.msSegmenter || intlSegmenter;
+    const fullText = sopts.msFullText || '_text' ;
+    const scoreKey = sopts.msScoreKey || '_score';
 
     const field = schema.path(fullText) as any;
     if (field && field.instance !== 'String') {
@@ -53,7 +53,7 @@ export class Chaser extends Cradle {
 
     super(schema, model);
 
-    this._csOpts = { segmenter, fullText, scoreKey };
+    this._msOpts = { segmenter, fullText, scoreKey };
     this._textable = collectTextable(schema, '', new Set<string>(), fullText);
     this._textableUnselected = new Set(
       [...this._textable].filter(f => ((schema.path(f) as any)?.options || {}).select === false),
@@ -88,7 +88,7 @@ export class Chaser extends Cradle {
   /** 查询关键词分词，结果以空格拼接后交给 $text */
   protected getFindText(text: string): string {
     if (!text) return '';
-    return this._csOpts.segmenter(text)
+    return this._msOpts.segmenter(text)
       .map(t => String(t ?? '').trim())
       .filter(Boolean)
       .join(' ');
@@ -98,7 +98,7 @@ export class Chaser extends Cradle {
 
   /** add：先按入参生成 fullText，再交给 Cradle 落库（create / upsert 新增均走这里） */
   add(data: Record<string, any>): [ any, string ] {
-    const payload = { ...(data || {}), [this._csOpts.fullText]: this.getFullText(data) };
+    const payload = { ...(data || {}), [this._msOpts.fullText]: this.getFullText(data) };
     return super.add(payload);
   }
 
@@ -111,7 +111,7 @@ export class Chaser extends Cradle {
       const src = this._textableUnselected.size ? await this.loadTextDoc(id) : doc;
       await this.getModel().collection.updateOne(
         { _id: doc._id },
-        { $set: { [this._csOpts.fullText]: this.getFullText(src) } },
+        { $set: { [this._msOpts.fullText]: this.getFullText(src) } },
       );
       return [ doc, count ];
     })() as unknown as [ any, number ];
@@ -131,22 +131,44 @@ export class Chaser extends Cradle {
   /* ---------- 查询：分词 + 打分 ---------- */
 
   /**
-   * wd 先经 getFindText 分词，再走 $text.$search
-   * 自动把评分加入投影和排序
+   * 对 find 中的顶层 $text.$search 分词；返回替换后的 find 与是否仍存在有效全文条件
+   * 分词结果为空时移除 $text（退化为无全文条件），其余情况交给 mixConds 校验
+   */
+  private tokenizeFind(find?: FindSpec): { find?: FindSpec; active: boolean } {
+    if (!find || typeof find !== 'object' || Array.isArray(find)) return { find, active: false };
+    const text = (find as Record<string, any>).$text;
+    if (!text || typeof text !== 'object' || Array.isArray(text)
+      || typeof text.$search !== 'string') {
+      return { find, active: false };
+    }
+    const raw = text.$search.trim();
+    if (!raw) return { find, active: false };
+    const segmented = this.getFindText(raw);
+    if (!segmented) {
+      const { $text: _omit, ...rest } = find as Record<string, any>;
+      return { find: rest, active: false };
+    }
+    return {
+      find: { ...(find as Record<string, any>), $text: { ...text, $search: segmented } },
+      active: true,
+    };
+  }
+
+  /**
+   * 顶层 $text.$search 先经 getFindText 分词，再交 Cradle 的 $text 检索
+   * 有有效全文检索时自动把评分加入投影和排序
    */
   search(params: SearchParams, ctx: Context): SearchResult {
-    const wd = typeof params.wd === 'string' ? params.wd.trim() : '';
-    if (! wd) return super.search(params, ctx);
-
-    const text = this.getFindText(wd);
-    if (! text) {
-      const { wd: _omit, ...rest } = params;
-      return super.search(rest as SearchParams, ctx);
+    const prep = this.tokenizeFind(params.find);
+    if (!prep.active) {
+      return prep.find === params.find
+        ? super.search(params, ctx)
+        : super.search({ ...params, find: prep.find }, ctx);
     }
 
     // 增加匹配度打分排序和字段投影
-    const score = this._csOpts.scoreKey;
-    const next: SearchParams = { ...params, wd: text };
+    const score = this._msOpts.scoreKey;
+    const next: SearchParams = { ...params, find: prep.find };
     if (! params.sort) next.sort = { [score]: { $meta: 'textScore' } } as any;
     if (! params.cols) next.cols = { [score]: { $meta: 'textScore' } } as any;
     else next.cols = { ...next.cols, [score]: { $meta: 'textScore' } } as any;
@@ -155,19 +177,16 @@ export class Chaser extends Cradle {
   }
 
   /**
-   * wd 同样先经 getFindText 分词，其余沿用 Cradle.statis
+   * 顶层 $text 同样先经 getFindText 分词，其余沿用 Cradle.statis
    */
   statis(params: StatisParams, ctx: Context): StatisResult {
-    const wd = typeof params.wd === 'string' ? params.wd.trim() : '';
-    if (! wd) return super.statis(params, ctx);
-
-    const text = this.getFindText(wd);
-    if (! text) {
-      const { wd: _omit, ...rest } = params;
-      return super.statis(rest as StatisParams , ctx);
+    const prep = this.tokenizeFind(params.find);
+    if (!prep.active) {
+      return prep.find === params.find
+        ? super.statis(params, ctx)
+        : super.statis({ ...params, find: prep.find }, ctx);
     }
-
-    return super.statis({ ...params, wd: text }, ctx);
+    return super.statis({ ...params, find: prep.find }, ctx);
   }
 }
 
@@ -234,7 +253,7 @@ function getDocVal(val: any, name: string): any {
 }
 
 /** 默认分词器：Intl.Segmenter（word 粒度，过滤非词项并小写），零依赖 */
-export const intlSegmenter: CsSegmenter = (() => {
+export const intlSegmenter: MsSegmenter = (() => {
   const seg = new (Intl as any).Segmenter(undefined, { granularity: 'word' });
   return (text: string) => [...seg.segment(text)]
     .filter((s: any) => s.isWordLike)
@@ -246,7 +265,7 @@ export const intlSegmenter: CsSegmenter = (() => {
  * cfs 是否使用 cutForSearch 方式（含子词，召回更高，结果更长）
  * hmm 是否开启 hmm 模型（召回更高）
  */
-export function buildJiebaSegmenter(cfs = false, hmm = false): CsSegmenter {
+export function buildJiebaSegmenter(cfs = false, hmm = false): MsSegmenter {
   return (text: string) => {
     const jieba = loadJieba();
     const words = cfs ? jieba.cutForSearch(text, hmm) : jieba.cut(text, hmm);
