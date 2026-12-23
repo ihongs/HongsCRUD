@@ -10,8 +10,8 @@
 
 import type { Schema, Model } from 'mongoose';
 import type { Client } from '@opensearch-project/opensearch';
-import type { SyncOpts, SyncFindOpts, SyncCullOpts, SyncStat, SearchSpec, ChaserOpts, OsOpts, OsLeaf, OsCond, OsFind } from './types';
-import type { FindSpec, SortSpec, ColsSpec, Find, FindParams, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
+import type { SyncOpts, SyncFindOpts, SyncCullOpts, SyncStat, SearchSpec, ChaserOpts, OsOpts, OsLeaf, OsCond, OsFind, OsQuery } from './types';
+import type { FindSpec, SortSpec, ColsSpec, FindParams, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
 import { Cradle, CrudError, CrudErrno, mixFinds, mixConds, fillSearchRefs, fillStatisRefs } from '../index';
 
 export * from './types';
@@ -32,53 +32,56 @@ export function getClient(): Client | undefined {
 
 /* ---------- FindChain ---------- */
 
-/** OpenSearch find 的执行封装：query 取查询结果并暂存，all / one / count 在该结果上处理 */
+/** OpenSearch find 的执行封装：复用已构建的查询，fetch / count 在此之上执行 */
 class OsFindChain implements OsFind {
   private _total?: boolean;
   private _score?: ScoreMode;
-  private _query?: Promise<any>;
+  private _cache?: OsQuery;
 
   constructor(
     private readonly _params: FindParams,
-    private readonly _exec: (params: FindParams, score?: ScoreMode, total?: boolean) => Promise<any>,
-    private readonly _docs: (hits: any[], cols?: ColsSpec) => Promise<any[]>,
+    private readonly _build : (params: FindParams, score?: ScoreMode, total?: boolean) => OsQuery,
+    private readonly _docs  : (hits: any[], cols?: ColsSpec) => Promise<any[]>,
   ) {}
 
-  /** 绑定 track_total_hits，修改后已暂存的查询结果失效 */
+  /** 绑定 track_total_hits，修改后已构建的查询失效 */
   total(total: boolean): this {
     this._total = total;
-    this._query = undefined;
+    this._cache = undefined;
     return this;
   }
 
-  /** 设置打分模式，修改后已暂存的查询结果失效 */
+  /** 设置打分模式，修改后已构建的查询失效 */
   score(mode: ScoreMode): this {
     this._score = mode;
-    this._query = undefined;
+    this._cache = undefined;
     return this;
   }
 
-  /** 获取查询结果并暂存；同一查询重复调用返回同一结果 */
-  query(): Promise<any> {
-    if (!this._query) this._query = this._exec(this._params, this._score, this._total);
-    return this._query;
+  /** 懒构建可复用查询（getConds / getSort 只构建一次，track_total_hits / score 变化时重建） */
+  private cache(): OsQuery {
+    if (! this._cache) this._cache = this._build(this._params, this._score, this._total);
+    return this._cache;
   }
 
-  all(): Promise<any[]> {
-    return this.query()
+  /**
+   * 执行查询并返回原始命中结果：start / limit 可选，缺省用构造参数，均为 0 表示不限；
+   * 复用同一构建好的查询体（不含分页），仅按本次 start / limit 请求
+   */
+  query(start?: number, limit?: number): Promise<any> {
+    return this.cache()(start, limit);
+  }
+
+  /** 取回文档数组（回填后的结果），start / limit 与 query 一一对应 */
+  fetch(start?: number, limit?: number): Promise<any[]> {
+    return this.query(start, limit)
       .then(data => this._docs(data?.hits?.hits ?? [], this._params.cols));
-  }
-
-  one(): Promise<any> {
-    return this.query()
-      .then(data => this._docs((data?.hits?.hits ?? []).slice(0, 1), this._params.cols))
-      .then(list => list[0] ?? null);
   }
 
   count(): Promise<number> {
     if (this._total !== true) {
       this._total = true;
-      this._query = undefined;
+      this._cache = undefined;
     }
     return this.query().then(data => data?.hits?.total?.value ?? 0);
   }
@@ -304,21 +307,21 @@ export class Chaser extends Cradle {
 
   /**
    * 把合并后的查询条件翻译为 OpenSearch query DSL（对照表见 2.1），供 search / statis 共用
-   * cond 为 mixFinds / mixConds 的产物：顶层 $text / $vect 单独翻译，其余普通条件交给 collectAnd；
+   * cond 为 mixFinds / mixConds 的产物：顶层 $text / $vect 单独翻译，其余普通条件交给 groupConds；
    * mode 为 0 时普通条件进 filter；1 / 2 时按子句上的 score 等级拆入 must；
    * 顶层 $text / $vect 须参与打分（存在时 mode 至少为 1）
    */
-  getQuery(cond: FindSpec, mode: ScoreMode = 0): Record<string, any> {
+  protected getConds(cond: FindSpec, mode: ScoreMode = 0): Record<string, any> {
     if (!Object.keys(cond).length) return { match_all: {} };
 
     const { $text, $vect, ...rest } = cond;
     if (($text !== undefined || $vect !== undefined) && mode === 0) mode = 1;
 
     const conds: OsCond[] = [];
-    if (Object.keys(rest).length) this.collectAnd(conds, [rest], mode);
+    if (Object.keys(rest).length) this.groupConds(conds, [rest], mode);
     if ($text !== undefined) this.textConds(conds, $text);
     if ($vect !== undefined) this.vectConds(conds, $vect);
-    return this.wrapQuery(conds, mode);
+    return this.wrapConds(conds, mode);
   }
 
   /**
@@ -328,7 +331,7 @@ export class Chaser extends Cradle {
    * 含顶层 $vect 时，把过滤类子句折叠进 knn.filter 预过滤（k 在满足这些条件的文档中取近邻），
    * 参与打分的 $text / 字段级 $search 仍留在 must 计分
    */
-  protected wrapQuery(conds: OsCond[], mode: ScoreMode): Record<string, any> {
+  protected wrapConds(conds: OsCond[], mode: ScoreMode): Record<string, any> {
     if (mode === 0) {
       const filter = emitAnd(conds);
       return filter.length ? { bool: { filter } } : { match_all: {} };
@@ -370,11 +373,18 @@ export class Chaser extends Cradle {
     return Object.keys(bool).length ? { bool } : { match_all: {} };
   }
 
+  /** 翻译单个 find 对象（自身为独立 and 语境）的条件，返回带 nested 链的中间态 */
+  protected buildConds(spec: Record<string, any>, mode: ScoreMode = 0): OsCond[] {
+    const conds: OsCond[] = [];
+    this.groupConds(conds, [spec], mode);
+    return conds;
+  }
+
   /**
    * 收集 and 语境的条件：对象多键为隐式 and，$and 各元素并入同一语境（同 nested path 才可归组，见 1.3）
    * $or / $not 的产物为完整子句，各分支独立包裹、不跨分支归组；mode 只决定 $or 分支的 must/filter 结构
    */
-  protected collectAnd(conds: OsCond[], specs: Record<string, any>[], mode: ScoreMode = 0): void {
+  protected groupConds(conds: OsCond[], specs: Record<string, any>[], mode: ScoreMode = 0): void {
     for (const spec of specs) {
       for (const [key, val] of Object.entries(spec)) {
         if (key === '$and') {
@@ -385,7 +395,7 @@ export class Chaser extends Cradle {
               { operator: key },
             );
           }
-          this.collectAnd(conds, val, mode);
+          this.groupConds(conds, val, mode);
           continue;
         }
         if (key === '$or' ) {
@@ -396,13 +406,13 @@ export class Chaser extends Cradle {
               { operator: key },
             );
           }
-          const parts = val.map (b => this.collectOne(b, mode));
+          const parts = val.map (b => this.buildConds(b, mode));
           // 取各分支最小等级（1 优先于 2）：任一分支是搜索条件，'search' 模式下整组即参与
           const levels = parts.flat().map(c => c.score ?? 0);
           const score = levels.includes(1) ? 1 : levels.includes(2) ? 2 : 0;
           conds.push({
             clause: { bool: {
-              should: parts.map(cs => this.wrapQuery(cs, mode)),
+              should: parts.map(cs => this.wrapConds(cs, mode)),
               minimum_should_match: 1,
             } },
             ...(score ? { score: score as 1 | 2 } : {}),
@@ -417,7 +427,7 @@ export class Chaser extends Cradle {
               { operator: '$not' },
             );
           }
-          const clauses = emitAnd(this.collectOne(val));
+          const clauses = emitAnd(this.buildConds(val));
           // 多子句须先合成整体再取非：NOT(A AND B) 不等于 NOT A AND NOT B
           conds.push({ clause: clauses.length === 1
             ? { bool: { must_not: [clauses[0]] } }
@@ -431,24 +441,6 @@ export class Chaser extends Cradle {
         this.fieldConds(conds, key, val);
       }
     }
-  }
-
-  /** 翻译单个 find 对象（自身为独立 and 语境）的条件，返回带 nested 链的中间态 */
-  protected collectOne(spec: Record<string, any>, mode: ScoreMode = 0): OsCond[] {
-    const conds: OsCond[] = [];
-    this.collectAnd(conds, [spec], mode);
-    return conds;
-  }
-
-  /** 字段所属的 nested path 链（由外到内，内层为全路径），不在 nested 下为空数组 */
-  private nestedChain(fn: string): string[] {
-    const segs  = fn.split('.');
-    const chain: string[] = [];
-    for (let i = 1; i < segs.length; i ++) {
-      const p = segs.slice(0, i).join('.');
-      if (this._nestedPaths.has(p)) chain.push(p);
-    }
-    return chain;
   }
 
   /**
@@ -922,6 +914,17 @@ export class Chaser extends Cradle {
     });
   }
 
+  /** 字段所属的 nested path 链（由外到内，内层为全路径），不在 nested 下为空数组 */
+  private nestedChain(fn: string): string[] {
+    const segs  = fn.split('.');
+    const chain: string[] = [];
+    for (let i = 1; i < segs.length; i ++) {
+      const p = segs.slice(0, i).join('.');
+      if (this._nestedPaths.has(p)) chain.push(p);
+    }
+    return chain;
+  }
+
   /** 给 OpenSearch knn 子句附上 filter（预过滤），子句结构见 vectConds 的 $vect */
   private knnFiltered(clause: Record<string, any>, filter: Record<string, any>): Record<string, any> {
     const [field, params] = Object.entries(clause.knn as Record<string, any>)[0];
@@ -967,18 +970,17 @@ export class Chaser extends Cradle {
   }
 
   /**
-   * 按命中顺序回 mongo 取文档（见 2.2）：$in 查回（带软删条件）后按 OpenSearch 顺序重排，
-   * 已不在 mongo 的 id（索引滞后 / 已硬删）直接跳过不补位
+   * 按命中顺序回 mongo 取文档（见 2.2）：$in 查回后按 OpenSearch 顺序重排，
+   * 已不在 mongo 的 id（索引滞后 / 已硬删）直接跳过不补位；
+   * 直接查 Model 不走 find（find 可覆盖），也不加软删除条件（索引里只有有效文档，理论上已删的不该再查出）
    */
   protected async getDocs(hits: any[], cols?: ColsSpec, withScore?: boolean): Promise<any[]> {
     if (!hits.length) return [];
 
     // 字符串 _id 靠 mongoose 查询自动 cast（search 入口运行时不引 mongoose，见 2 节）
-    const cond: Record<string, any> = {
-      _id: { $in: hits.map(h => h._id) },
-      ...this.getSoftDeleteCond(),
-    };
-    const docs = await this.rawFind({ find: cond, cols }).all();
+    const q = this.getModel().find({ _id: { $in: hits.map(h => h._id) } });
+    if (cols) q.select(cols as any);
+    const docs = await q.exec();
     const byId = new Map(docs.map(d => [String(d._id), d] as [string, any]));
     const out : any[] = [];
     for (const h of hits) {
@@ -992,81 +994,95 @@ export class Chaser extends Cradle {
     return out;
   }
 
-  /* ---------- 覆盖：读走 OpenSearch（见 3 / 4 节） ---------- */
+  /**
+   * 构造可复用的 OpenSearch 查询：mixConds / getConds / 排序校验只做一次，
+   * 返回执行函数 (start?, limit?) => Promise<结果体>；
+   * start / limit 省略时用 params 中的值，均为 0 表示不限；每次调用只按本次分页套 from / size
+   */
+  protected getQuery(
+    params : FindParams,
+    score  : ScoreMode = 0,
+    total  : boolean   = false,
+  ): OsQuery {
+    const cond  = mixConds(params.find || {});
+    const query = this.getConds(cond, score);
+    const hasVector = cond.$vect !== undefined;
 
-  /** 直查 mongo：返回 mongo 原生 find 执行对象，绕过 OpenSearch，供兜底或与索引比对用 */
-  rawFind(params: FindParams = {}): Find {
-    return super.find(params);
+    const start0 = params.start !== undefined ? params.start : 0;
+    const limit0 = params.limit || 0;
+
+    let sort: Record<string, any>[] | undefined;
+    if (params.sort && Object.keys(params.sort).length) {
+      const { _score, ...others } = params.sort as Record<string, any>;
+      const restSort = Object.keys(others).length ? this.getSort(others as SortSpec, params) : [];
+      sort = _score !== undefined
+        ? [{ _score: { order: _score === 1 ? 'asc' : 'desc' } }, ...restSort]
+        : restSort;
+    } else if (hasVector) {
+      sort = [{ _score: { order: 'desc' } }];
+    }
+
+    return async (start?: number, limit?: number): Promise<any> => {
+      const from = start !== undefined ? start : start0;
+      if (!Number.isInteger(from) || from < 0) {
+        throw new CrudError(
+          `start ${from} is invalid`,
+          CrudErrno.PARAMS_INVALID,
+          { start: from },
+        );
+      }
+      const lim = limit !== undefined ? limit : limit0;
+      if (!Number.isInteger(lim) || lim < 0) {
+        throw new CrudError(
+          `limit ${lim} is invalid`,
+          CrudErrno.PARAMS_INVALID,
+          { limit: lim },
+        );
+      }
+
+      // from + size 不得超过 max_result_window（默认 10000），与 search 一致
+      const window = 10000;
+      const size   = lim || window - from;
+      if (from + size > window) {
+        throw new CrudError(
+          `start + limit ${from + size} exceeds max_result_window ${window}`,
+          CrudErrno.PARAMS_INVALID,
+          { start: from, limit: lim, window },
+        );
+      }
+
+      await this.makeIndex();
+      const body: Record<string, any> = {
+        query,
+        size ,
+        from,
+        _source: false,
+        track_total_hits: !!total,
+      };
+      if (sort) body.sort = sort;
+
+      const res = (await this.getClient().search({ index: this.getIndex(), body } as any)) as any;
+      return res?.body ?? res;
+    };
   }
 
+  /* ---------- 覆盖：读走 OpenSearch（见 3 / 4 节） ---------- */
+
   /**
-   * 按条件构造查询（find 接口，promise 风格）
-   * 忽略 id 等无关字段，可直接传入 SearchParams 等 params 对象；
-   * OpenSearch 相关开关通过 total() / score() 额外函数传递，条件 / 排序 / 分页 / 计数交 OpenSearch 执行，
-   * all / one 命中 id 回 mongo 取完整文档（与 search 一致），cols 交 mongo 投影
+   * 按条件构造查询（promise 风格）
+   * 应用 find / cols / sort / start / limit 构建查询，
+   * 忽略 id / mode / refs 等参数；
+   * .count() 返回总数；
+   * .fetch(start, limit) 返回文档数组（命中 id 回 mongodb 取完整文档），
+   * 默认 params 的 start / limit，均为 0 表示不限；
+   * 可以重复调用 fetch(start, limit) 获取分页片段。
    */
   find(params: FindParams = {}): OsFind {
     return new OsFindChain(
       params,
-      (p, score, total) => this.query(p, score, total),
+      (p, score, total) => this.getQuery(p, score, total),
       (hits, cols) => this.getDocs(hits, cols, false),
     );
-  }
-
-  /** OpenSearch 查询执行：按参数查询并返回结果体 */
-  async query(params: FindParams, score: ScoreMode = 0, total: boolean = false): Promise<any> {
-    await this.makeIndex();
-    const cond  = mixConds(params.find || {});
-    const query = this.getQuery(cond, score);
-    const hasVector = cond.$vect !== undefined;
-
-    const start = params.start !== undefined ? params.start : 0;
-    if (!Number.isInteger(start) || start < 0) {
-      throw new CrudError(
-        `start ${start} is invalid`,
-        CrudErrno.PARAMS_INVALID,
-        { start },
-      );
-    }
-    const limit = params.limit || 0;
-    if (!Number.isInteger(limit) || limit < 0) {
-      throw new CrudError(
-        `limit ${limit} is invalid`,
-        CrudErrno.PARAMS_INVALID,
-        { limit },
-      );
-    }
-
-    // from + size 不得超过 max_result_window（默认 10000），与 search 一致
-    const window = 10000;
-    const size   = limit || window - start;
-    if (start + size > window) {
-      throw new CrudError(
-        `start + limit ${start + size} exceeds max_result_window ${window}`,
-        CrudErrno.PARAMS_INVALID,
-        { start, limit, window },
-      );
-    }
-
-    const body: Record<string, any> = {
-      query,
-      size ,
-      from : start,
-      _source: false,
-      track_total_hits: !!total,
-    };
-    if (params.sort && Object.keys(params.sort).length) {
-      const { _score, ...others } = params.sort as Record<string, any>;
-      const restSort = Object.keys(others).length ? this.getSort(others as SortSpec, params) : [];
-      body.sort = _score !== undefined
-        ? [{ _score: { order: _score === 1 ? 'asc' : 'desc' } }, ...restSort]
-        : restSort;
-    } else if (hasVector) {
-      body.sort = [{ _score: { order: 'desc' } }];
-    }
-
-    const res = (await this.getClient().search({ index: this.getIndex(), body } as any)) as any;
-    return res?.body ?? res;
   }
 
   /**
@@ -1195,7 +1211,7 @@ export class Chaser extends Cradle {
           { operator: '$vect' },
         );
       }
-      const query = this.getQuery(cond);   // 不含 sift，各聚合自行叠加，见 4 节
+      const query = this.getConds(cond);   // 不含 sift，各聚合自行叠加，见 4 节
 
       // sift -> 条件（空数组视为没选，不生成条件），联动语义与 Cradle.statis 一致
       const selConds: Record<string, OsCond[]> = {};

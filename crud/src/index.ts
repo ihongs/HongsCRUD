@@ -145,26 +145,27 @@ class FindChain implements Find {
   private readonly _cond : Record<string, any>;
   private readonly _cols? : ColsSpec;
   private readonly _sort? : SortSpec;
-  private readonly _start?: number;
-  private readonly _limit?: number;
+  private readonly _start: number;
+  private readonly _limit: number;
+  private _query?: any;   // 基础查询（条件 / select / sort），首次 fetch 时构建并复用
 
   constructor(model: Model<any>, params: FindParams) {
     this._model = model;
     this._cond  = params.find || {};
     this._cols  = params.cols;
     this._sort  = params.sort;
-    this._start = params.start;
-    this._limit = params.limit;
+    this._start = params.start !== undefined ? params.start : 0;
+    this._limit = params.limit !== undefined ? params.limit : 0;
   }
 
-  /** 执行 find.exec，返回文档数组 */
-  all(): Promise<any[]> {
-    return this.apply(this._model.find(this._cond)).exec();
-  }
-
-  /** 执行 findOne.exec，返回单条文档或 null */
-  one(): Promise<any> {
-    return this.apply(this._model.findOne(this._cond)).exec();
+  /** 调 find.exec，返回文档数组 */
+  fetch(start?: number, limit?: number): Promise<any[]> {
+    const s = start !== undefined ? start : this._start;
+    const l = limit !== undefined ? limit : this._limit;
+    const q = !this._query ? this.query() : this.query().clone();
+    // 首次执行后基础查询会带上本次分页选项，clone 时显式覆盖，0 即不限
+    q.skip(s || 0).limit(l || 0);
+    return q.exec();
   }
 
   /** 调 countDocuments 计数（忽略 cols / sort / start / limit） */
@@ -172,13 +173,15 @@ class FindChain implements Find {
     return this._model.countDocuments(this._cond).exec();
   }
 
-  /** 套用 select / sort / skip / limit */
-  private apply(q: any): any {
-    if (this._cols ) q.select(this._cols as any);
-    if (this._sort ) q.sort  (this._sort as any);
-    if (this._start) q.skip  (this._start);
-    if (this._limit) q.limit (this._limit);
-    return q;
+  /** 构建并缓存基础查询（条件 / select / sort 只套一次） */
+  private query(): any {
+    if (! this._query) {
+      const q = this._model.find(this._cond);
+      if (this._cols) q.select(this._cols as any);
+      if (this._sort) q.sort  (this._sort as any);
+      this._query = q;
+    }
+    return this._query;
   }
 }
 
@@ -272,12 +275,26 @@ export class Cradle implements Crud {
 
   /**
    * 按条件构造查询（promise 风格）
-   * params.find 为查询条件，cols / sort / start / limit 对应 select / sort / skip / limit；
-   * 忽略 id 等无关字段，可直接传入 SearchParams 等 params 对象；
-   * all 走 find.exec 返回文档数组，one 走 findOne.exec 返回单条或 null，count 调 countDocuments 返回总数
+   * 应用 find / cols / sort / start / limit 构建查询，
+   * 对应 mongodb find / select / sort / skip / limit，
+   * 忽略 id / mode / refs 等参数；
+   * .count() 返回总数；
+   * .fetch(start, limit) 返回文档数组，
+   * 默认 params 的 start / limit，均为 0 表示不限；
+   * 可以重复调用 fetch(start, limit) 获取分页片段。
    */
   find(params: FindParams = {}): Find {
-    return new FindChain(this.getModel(), params);
+    const sdel = this.getSoftDeleteCond();
+    const find = sdel ? mixConds(params.find || {}, sdel) : params.find;
+    return new FindChain(this.getModel(), { ...params, find });
+  }
+
+  /**
+   * 按条件取单条文档（start 固定 0、limit 固定 1），无命中返回 null
+   */
+  findOne(params: FindParams = {}): Promise<any> {
+    return this.find({ ...params, start: 0, limit: 1 }).fetch()
+      .then(list => list[0] ?? null);
   }
 
   /**
@@ -367,7 +384,8 @@ export class Cradle implements Crud {
    */
   chkIds(ids: string[], find?: Record<string, any>, loose?: boolean, action: string = 'update'): Promise<string[]> {
     const cond = mixFinds(ids, find);
-    return this.find({ find: cond, cols: { _id: 1 } }).all()
+    // 直接查 Model：仅校验文档是否存在（含已软删记录，交由后续 set / delAll 处理），不走可覆盖的 find
+    return this.getModel().find(cond).select({ _id: 1 }).exec()
       .then(docs => {
         const   existIds = new Set(docs.map(doc => String((doc as any)._id)));
         const   operable: string[] = [];
@@ -446,8 +464,7 @@ export class Cradle implements Crud {
 
   search(params: SearchParams, ctx: Context): SearchResult {
     const { id, mode, find = {}, sort, cols, refs, start = 0 } = params;
-    const sdel  = this.getSoftDeleteCond();
-    const cond  = mixFinds(id, find, sdel);
+    const cond  = mixFinds(id, find);
 
     // 0 不限，默认 limitDef，受 limitMax 约束
     const opts  = (this.getSchema() as any).options || {};
@@ -462,11 +479,12 @@ export class Cradle implements Crud {
       );
     }
 
+    const chain = this.find({ find: cond, cols, sort });
     if (mode === 'only-total') {
-      return this.find({ find: cond }).count().then(total => ({ total })) as unknown as SearchResult;
+      return chain.count().then(total => ({ total })) as unknown as SearchResult;
     }
 
-    const buildQuery = () => this.find({ find: cond, cols, sort, start, limit }).all();
+    const buildQuery = () => chain.fetch(start, limit);
 
     // 先正常 search，最后调函数补充 refs（only-total 无 list 不需要）
     const withRefs = (promise: Promise<any>): Promise<any> =>
@@ -479,15 +497,15 @@ export class Cradle implements Crud {
     if (mode === 'list-total') {
       return withRefs(Promise.all([
         buildQuery(),
-        this.find({ find: cond }).count(),
+        chain.count(),
       ]).then(([list, total]) => ({ list, total }))) as unknown as SearchResult;
     }
 
     if (mode === 'list-more') {
       return withRefs(Promise.all([
         buildQuery(),
-        this.find({ find: cond, cols: { _id: 1 }, start: start + limit }).one(),
-      ]).then(([list, more]) => ({ list, more: !!more }))) as unknown as SearchResult;
+        chain.fetch(start + limit, 1),
+      ]).then(([list, next]) => ({ list, more: next.length > 0 }))) as unknown as SearchResult;
     }
 
     return withRefs(buildQuery().then(list => ({ list }))) as unknown as SearchResult;
@@ -610,7 +628,6 @@ export class Cradle implements Crud {
 
   upsert(params: UpsertParams, _ctx: Context): UpsertResult {
     const { uks = ['_id'], items } = params;
-    const  sdel = this.getSoftDeleteCond();
 
     return (async (): Promise<UpsertResult> => {
       let   created = 0;
@@ -636,9 +653,7 @@ export class Cradle implements Crud {
           } else {
             for (const uk of uks) cond[uk] = data[uk];
           }
-          const fullCond = sdel ? { ...cond, ...sdel } : cond;
-
-          const exist: any = await this.find({ find: fullCond, cols: { _id: 1 } }).one();
+          const exist: any = await this.findOne({ find: cond, cols: { _id: 1 } });
 
           if (exist) {
             // 存在则更新：去掉 _id 避免修改不可变字段

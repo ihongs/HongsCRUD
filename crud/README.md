@@ -813,17 +813,17 @@ class UserChaser extends Chaser {
 - `nested` 字段：查询条件自动按 path 归组合并进同一个 nested query（保证同元素语义），排序自动带 `nested: { path }` 与 `mode`（升序 `min`、降序 `max`），`statis` 统计自动内嵌 `reverse_nested` 回到父文档计数。
 - 不加软删除条件：索引里只有有效文档；「已伪删但尚未同步」的滞后命中由回 mongo 查询的软删除条件自然过滤（等同跳过）。
 
-**自定义查询**：`getQuery(cond, mode)` 是 `search` / `statis` 共用的翻译入口（返回完整 query DSL），`cond` 为 `mixFinds` / `mixConds` 合并后的条件（顶层 `$text` / `$vect` 与普通条件），`mode` 为打分模式。重写它即可处理自定义条件、拼接 script query。约定虚拟字段 `vFieldx` 表示 `field1 * 0.8 + field2 * 0.5 >= 阈值`：
+**自定义查询**：`getConds(cond, mode)` 是 `search` / `statis` 共用的翻译入口（返回完整 query DSL），`cond` 为 `mixFinds` / `mixConds` 合并后的条件（顶层 `$text` / `$vect` 与普通条件），`mode` 为打分模式。重写它即可处理自定义条件、拼接 script query。约定虚拟字段 `vFieldx` 表示 `field1 * 0.8 + field2 * 0.5 >= 阈值`：
 
 ```ts
 class MyChaser extends Chaser {
-  getQuery(
+  getConds(
     cond : FindSpec,                     // mixFinds 合并后的条件：顶层 $text / $vect + 普通条件
     mode : 0 | 1 | 2 = 0,                // 0 不打分 / 1 文本打分 / 2 尽可能多条件打分
   ): Record<string, any> {
     // 先摘出自定义键，其余原样交给 super；否则会被 fieldConds 当字段名校验而抛 PARAMS_INVALID
     const { vFieldx, ...rest } = (cond || {}) as Record<string, any>;
-    const base = super.getQuery(rest, mode);
+    const base = super.getConds(rest, mode);
     if (vFieldx === undefined) return base;
 
     const min = typeof vFieldx === 'object' ? vFieldx.$gte : vFieldx;
@@ -843,7 +843,7 @@ class MyChaser extends Chaser {
 
 - 调用侧无感：`search({ find: { vFieldx: { $gte: 10 } } })`，可与普通字段条件、顶层 `$text` / `$vect`、`score` 混用。
 - `mixFinds` 在 `search` / `statis` 里完成，传进来时顶层 `$text` / `$vect` 已经提取好；`mode` 由 `score` 折算（`'search'` → 1、`'filter'` → 2、无 → 0），存在 `$text` / `$vect` 时至少为 1，`statis` 不传 `mode`（等价 0），自定义条件在列表与统计里口径一致。
-- 只扩展「单字段 + 新操作符」时，重写 `fieldConds(conds, field, value)` 更轻；需要改整棵查询（虚拟字段、脚本、跨条件合并）再用 `getQuery`。
+- 只扩展「单字段 + 新操作符」时，重写 `fieldConds(conds, field, value)` 更轻；需要改整棵查询（虚拟字段、脚本、跨条件合并）再用 `getConds`。
 - script query 依赖 doc values：引用字段须可索引且 `syncable` 非 false；作为过滤条件时放 `filter` 不污染分数，若要参与相关度需改用 `function_score` / `script_score`。
 
 **自定义排序**：`getSort` 为 `protected`，负责把外部 `sort` 翻译为引擎 sort 数组（数组序即多级排序优先级），重写它可接入脚本排序。如约定虚拟字段 `vFieldx` 表示按 `field1 * 0.8 + field2 * 0.5` 加权排序：

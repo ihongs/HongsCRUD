@@ -66,16 +66,27 @@ export interface DeleteResult {
   [key: string]: any;
 }
 
-/** find 的执行接口：all 走 find.exec，one 走 findOne.exec，count 调 countDocuments */
 export interface Find {
-  all  (): Promise<any[ ]>;
-  one  (): Promise<any   >;
+  /**
+   * 获取查询结果（Promise 文档数组）
+   * 可以重复调用，例如分批查询处理：
+   * const f = xxx.find(params);
+   * for (let a, i = 0, j = 100; (a = await f.fetch(i, j)).length; i += j) {
+   *   // 处理 ...
+   *   if (a.length < j) break;
+   * }
+   * @param start 覆盖 params.start
+   * @param limit 覆盖 params.limit
+   */
+  fetch(start?: number, limit?: number): Promise<any[]>;
+
+  /**
+   * 获取查询结果总数（Promise 数字）
+   * 忽略 cols / sort / start / limit
+   */
   count(): Promise<number>;
 }
 
-/**
- * find 查询参数：同 SearchParams，id 等无关字段会被忽略
- */
 export interface FindParams {
   find? : FindSpec;
   cols? : ColsSpec;

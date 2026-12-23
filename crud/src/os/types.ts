@@ -1,6 +1,6 @@
 // AI 注意：我有对齐强迫症，不要删除用于对齐的空格
 
-import type { Find, FindParams } from '../types';
+import type { Find } from '../types';
 
 export type { TextSpec, VectSpec } from '../types';
 
@@ -79,12 +79,15 @@ export interface OsCond {
   score?   : 1 | 2;    // 打分等级：1 = 搜索条件，2 = 正向条件；'search' 模式取 1，'filter' 模式取 1 与 2；缺省不参与
 }
 
-/** OpenSearch find 接口：在通用 Find 上增加 OpenSearch 查询相关的额外函数 */
+/** 在通用 Find 上增加搜索引擎的额外函数 */
 export interface OsFind extends Find {
-  /** 绑定 OpenSearch 查询的 track_total_hits，默认 false；count 会自动置为 true */
+  /** 绑定查询的 track_total_hits，默认 false；count 会自动置为 true */
   total(total: boolean): this;
   /** 打分模式：0 不打分 / 1 仅搜索条件打分 / 2 搜索条件与正向条件均参与打分 */
   score(mode: 0 | 1 | 2): this;
-  /** 获取 OpenSearch 查询结果并暂存（同一查询重复调用返回同一结果） */
-  query(): Promise<any>;
+  /** 执行查询并返回原始命中结果；start / limit 可选，与 fetch 对应 */
+  query(start?: number, limit?: number): Promise<any>;
 }
+
+/** 可复用的查询：入参 start / limit 可选，缺省用构建时 params 中的值 */
+export type OsQuery = (start?: number, limit?: number) => Promise<any>;
