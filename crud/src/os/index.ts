@@ -78,6 +78,11 @@ class OsFindChain implements OsFind {
       .then(data => this._docs(data?.hits?.hits ?? [], this._params.cols));
   }
 
+  /** 取第一条（start: 0, limit: 1），无命中返回 null */
+  first(): Promise<any> {
+    return this.fetch(0, 1).then(list => list[0] ?? null);
+  }
+
   count(): Promise<number> {
     if (this._total !== true) {
       this._total = true;
@@ -1075,7 +1080,8 @@ export class Chaser extends Cradle {
    * .count() 返回总数；
    * .fetch(start, limit) 返回文档数组（命中 id 回 mongodb 取完整文档），
    * 默认 params 的 start / limit，均为 0 表示不限；
-   * 可以重复调用 fetch(start, limit) 获取分页片段。
+   * 可以重复调用 fetch(start, limit) 获取分页片段；
+   * .first() 取第一条（start: 0, limit: 1），无命中返回 null。
    */
   find(params: FindParams = {}): OsFind {
     return new OsFindChain(

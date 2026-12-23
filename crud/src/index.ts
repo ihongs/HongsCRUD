@@ -168,6 +168,11 @@ class FindChain implements Find {
     return q.exec();
   }
 
+  /** 取第一条（start: 0, limit: 1），无命中返回 null */
+  first(): Promise<any> {
+    return this.fetch(0, 1).then(list => list[0] ?? null);
+  }
+
   /** 调 countDocuments 计数（忽略 cols / sort / start / limit） */
   count(): Promise<number> {
     return this._model.countDocuments(this._cond).exec();
@@ -281,20 +286,13 @@ export class Cradle implements Crud {
    * .count() 返回总数；
    * .fetch(start, limit) 返回文档数组，
    * 默认 params 的 start / limit，均为 0 表示不限；
-   * 可以重复调用 fetch(start, limit) 获取分页片段。
+   * 可以重复调用 fetch(start, limit) 获取分页片段；
+   * .first() 取第一条（start: 0, limit: 1），无命中返回 null。
    */
   find(params: FindParams = {}): Find {
     const sdel = this.getSoftDeleteCond();
     const find = sdel ? mixConds(params.find || {}, sdel) : params.find;
     return new FindChain(this.getModel(), { ...params, find });
-  }
-
-  /**
-   * 按条件取单条文档（start 固定 0、limit 固定 1），无命中返回 null
-   */
-  findOne(params: FindParams = {}): Promise<any> {
-    return this.find({ ...params, start: 0, limit: 1 }).fetch()
-      .then(list => list[0] ?? null);
   }
 
   /**
@@ -653,7 +651,7 @@ export class Cradle implements Crud {
           } else {
             for (const uk of uks) cond[uk] = data[uk];
           }
-          const exist: any = await this.findOne({ find: cond, cols: { _id: 1 } });
+          const exist: any = await this.find({ find: cond, cols: { _id: 1 } }).first();
 
           if (exist) {
             // 存在则更新：去掉 _id 避免修改不可变字段

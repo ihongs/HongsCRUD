@@ -81,6 +81,11 @@ export interface Find {
   fetch(start?: number, limit?: number): Promise<any[]>;
 
   /**
+   * 取第一条文档（start: 0, limit: 1），无命中返回 null
+   */
+  first(): Promise<any>;
+
+  /**
    * 获取查询结果总数（Promise 数字）
    * 忽略 cols / sort / start / limit
    */

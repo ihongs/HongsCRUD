@@ -136,7 +136,7 @@ mongoose 选项到 JSON Schema 的映射：
 | `reference: { ... }` | `x-reference` |
 | `enumTags: { ... }` | `x-enum-tags` |
 
-然后，`new Cradle(userSchema)` 即可获得 `create` / `update` / `delete` / `search` / `statis` / `upsert` / `schema` 能力。
+然后，`new Cradle(userSchema)` 即可获得 `create` / `update` / `delete` / `search` / `statis` / `upsert` / `schema` 能力；服务端代码还可直接用程序侧的 `find(params)` 查询（见 2.8）。
 
 ---
 
@@ -349,6 +349,37 @@ mongoose 选项到 JSON Schema 的映射：
 - **扩展关键字**：`x-immutable`（创建后不可改）、`x-countable`（可被 `statis()` 统计）、`x-reference`（关联数据来源）、`x-enum-tags`（枚举值 → 标签映射）。
 - **`required` 只在 object 节点上**：根节点及子文档节点用 `required: string[]`，字段节点自身不带 `required`。
 - 数组与子文档递归展开：`[String]` → `items: { type: 'string' }`，`[SubDocument]` → `items: { type: 'object', properties: {...} }`，`Map` → `additionalProperties: { ... }`。
+
+### 2.8 find（程序侧查询接口）
+
+不走 `callFunc`（不在 `callable` 白名单），供服务端代码直接按条件查询：
+
+```ts
+const f = userCrud.find({ find: { status: 'active' }, cols: { name: 1 }, sort: { createdAt: -1 } });
+await f.fetch();          // 全部命中（start / limit 默认 0 即不限）
+await f.fetch(0, 20);     // 分页：覆盖 params.start / params.limit
+await f.first();          // 首条（start: 0, limit: 1），无命中返回 null
+await f.count();          // 命中总数（忽略 cols / sort / start / limit）
+```
+
+- `params` 类型为 `FindParams`：支持 `find` / `cols` / `sort` / `start` / `limit`，忽略 `id` / `mode` / `refs` 等其余字段，可直接传入 `SearchParams`。
+- `fetch(start?, limit?)` 返回 `Promise<any[]>`；`start / limit` 可省略，缺省用 params 中的值（默认 0，即不限）；同一 Find 可重复 `fetch` 取不同分页，复用已构建的基础查询。
+- `first()` 固定 `start: 0, limit: 1`；`count()` 走 `countDocuments`。
+- `Cradle.find` 自动并入软删除排除条件（`softDelete` 生效时）；`statis` 等聚合路径自行处理。
+
+ES / OpenSearch 的 `Chaser.find(params)` 返回 `EsFind` / `OsFind`（继承 `Find`），额外提供：
+
+```ts
+const f = userCrud.find({ find: { status: 'active' }, sort: { createdAt: -1 } });
+f.total(true);            // 绑定 track_total_hits（默认 false；count 自动置 true）
+f.score(1);               // 打分模式：0 不打分 / 1 仅搜索条件 / 2 搜索条件与正向条件
+const hits = await f.query(0, 20);   // 引擎原始命中结果（省略 start / limit 时用 params 中的值）
+const list = await f.fetch(0, 20);   // 与 query 对应：命中 id 回 mongo 取完整文档并按引擎顺序重排
+```
+
+- `query(start?, limit?)` 返回引擎原始响应体；`fetch(start?, limit?)` 与之一一对应，返回回表后的文档数组；`first()` / `count()` 同 `Find`。
+- ES / OpenSearch 索引里只有有效文档，查询与回表均不加软删除条件。
+- `total()` / `score()` 变化后会丢弃已构建的查询体，下次执行按新参数重建。
 
 ---
 
@@ -656,6 +687,7 @@ export class Chaser extends Cradle {
   protected toEsDoc(doc: any): Record<string, any>;
 
   /* ---------- 覆盖：读走引擎 ---------- */
+  find(params: FindParams): EsFind;      // 程序侧查询（EsFind：fetch / first / count / total / score / query；OpenSearch 为 OsFind）
   search(params: SearchParams, ctx: Context): Promise<SearchResult>;
   statis(params: StatisParams, ctx: Context): Promise<StatisResult>;
 
@@ -813,11 +845,11 @@ class UserChaser extends Chaser {
 - `nested` 字段：查询条件自动按 path 归组合并进同一个 nested query（保证同元素语义），排序自动带 `nested: { path }` 与 `mode`（升序 `min`、降序 `max`），`statis` 统计自动内嵌 `reverse_nested` 回到父文档计数。
 - 不加软删除条件：索引里只有有效文档；「已伪删但尚未同步」的滞后命中由回 mongo 查询的软删除条件自然过滤（等同跳过）。
 
-**自定义查询**：`getConds(cond, mode)` 是 `search` / `statis` 共用的翻译入口（返回完整 query DSL），`cond` 为 `mixFinds` / `mixConds` 合并后的条件（顶层 `$text` / `$vect` 与普通条件），`mode` 为打分模式。重写它即可处理自定义条件、拼接 script query。约定虚拟字段 `vFieldx` 表示 `field1 * 0.8 + field2 * 0.5 >= 阈值`：
+**自定义查询**：`getConds(cond, mode)`（`protected`）是 `search` / `statis` 及 `find` 共用的翻译入口（返回完整 query DSL），`cond` 为 `mixFinds` / `mixConds` 合并后的条件（顶层 `$text` / `$vect` 与普通条件），`mode` 为打分模式。重写它即可处理自定义条件、拼接 script query。约定虚拟字段 `vFieldx` 表示 `field1 * 0.8 + field2 * 0.5 >= 阈值`：
 
 ```ts
 class MyChaser extends Chaser {
-  getConds(
+  protected getConds(
     cond : FindSpec,                     // mixFinds 合并后的条件：顶层 $text / $vect + 普通条件
     mode : 0 | 1 | 2 = 0,                // 0 不打分 / 1 文本打分 / 2 尽可能多条件打分
   ): Record<string, any> {
@@ -844,6 +876,7 @@ class MyChaser extends Chaser {
 - 调用侧无感：`search({ find: { vFieldx: { $gte: 10 } } })`，可与普通字段条件、顶层 `$text` / `$vect`、`score` 混用。
 - `mixFinds` 在 `search` / `statis` 里完成，传进来时顶层 `$text` / `$vect` 已经提取好；`mode` 由 `score` 折算（`'search'` → 1、`'filter'` → 2、无 → 0），存在 `$text` / `$vect` 时至少为 1，`statis` 不传 `mode`（等价 0），自定义条件在列表与统计里口径一致。
 - 只扩展「单字段 + 新操作符」时，重写 `fieldConds(conds, field, value)` 更轻；需要改整棵查询（虚拟字段、脚本、跨条件合并）再用 `getConds`。
+- 查询体构建与执行分离：`getQuery(params, score, total)`（`protected`）返回可复用执行函数 `(start?, limit?) => Promise<any>`，其中 `getConds` / `getSort` 结果只构建一次、不含分页；一般重写 `getConds` 即可，需要替换整个查询构建 / 执行流程时再重写 `getQuery`。
 - script query 依赖 doc values：引用字段须可索引且 `syncable` 非 false；作为过滤条件时放 `filter` 不污染分数，若要参与相关度需改用 `function_score` / `script_score`。
 
 **自定义排序**：`getSort` 为 `protected`，负责把外部 `sort` 翻译为引擎 sort 数组（数组序即多级排序优先级），重写它可接入脚本排序。如约定虚拟字段 `vFieldx` 表示按 `field1 * 0.8 + field2 * 0.5` 加权排序：
