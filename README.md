@@ -6,14 +6,17 @@
 2. **数据结构自省** —— `schema` 方法整理 Mongoose Schema，输出结构化的字段、枚举、关联描述，供前端表单、文档生成，亦可供 AI Agent 消费。
 3. **权限简单可控** —— 全接口强制角色权限校验 + `isPermitted` 内部补充校验，多层防线把控外部调用。
 
-> 核心机制详见 [crud/README.md](./crud/README.md)，ElasticSearch 支持详见其第 5 节，OpenSearch 支持详见其第 6 节。
+> 核心机制详见 [crud/README.md](./crud/README.md)，Elasticsearch / OpenSearch 支持详见其第 5 节。
 
 ## 技术栈
 
-- **基础语言**：[TypeScript](https://www.typescriptlang.org/)
-- **数据建模**：[Mongoose](https://mongoosejs.com/) `^8.0.0`
-- **服务框架**：[Koa](https://koajs.com/) `^2.15.0`（含 `koa-bodyparser`）
 - **接口协议**：JSON-RPC 2.0
+- **基础语言**：[TypeScript](https://www.typescriptlang.org/)
+- **服务框架**：[Koa](https://koajs.com/) `^2.15.0`（含 `koa-bodyparser`）
+- **数据建模**：[Mongoose](https://mongoosejs.com/) `^8 || ^9`
+- **数据检索（可选）**：[Elasticsearch](https://www.elasticsearch.org/)（`@elastic/elasticsearch` `^8 || ^9`）/ [OpenSearch](https://opensearch.org/)（`@opensearch-project/opensearch` `^3`）
+- **中文分词（可选，默认 intlSegmenter）**：[Jieba](https://github.com/node-rs/node-rs/tree/master/packages/jieba)（`@node-rs/jieba` `^2`）
+- **键值缓存（可选，亦可 mongoose）**：[Redis](https://redis.io/)（`redis` `^4`）
 
 ## 目录结构
 

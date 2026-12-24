@@ -14,7 +14,7 @@
 npm install hongs-crud
 ```
 
-> 依赖（peer）：mongoose `^7 || ^8`；`@node-rs/jieba` `^2`（可选，仅使用 MS 检索组件的 jieba 分词器时需要）；`@elastic/elasticsearch` `^8 || ^9`（可选，仅使用 ES 检索组件时需要；ES 8 仅支持非向量查询，顶层 `$vect` 需 ES 9+ 服务端）；`@opensearch-project/opensearch` `^3`（可选，仅使用 OpenSearch 检索组件时需要）；`redis` `^4`（可选，仅使用 KV 的 RedisRoster 时需要）
+> 依赖（peer）：mongoose `^8 || ^9`（mongoose 9 需 Node.js 20.19+）；`@node-rs/jieba` `^2`（可选，仅使用 MS 检索组件的 jieba 分词器时需要）；`@elastic/elasticsearch` `^8 || ^9`（可选，仅使用 ES 检索组件时需要；ES 8 仅支持非向量查询，顶层 `$vect` 需 ES 9+ 服务端）；`@opensearch-project/opensearch` `^3`（可选，仅使用 OpenSearch 检索组件时需要）；`redis` `^4`（可选，仅使用 KV 的 RedisRoster 时需要）
 
 ---
 
@@ -358,13 +358,14 @@ mongoose 选项到 JSON Schema 的映射：
 const f = userCrud.find({ find: { status: 'active' }, cols: { name: 1 }, sort: { createdAt: -1 } });
 await f.fetch();          // 全部命中（start / limit 默认 0 即不限）
 await f.fetch(0, 20);     // 分页：覆盖 params.start / params.limit
-await f.first();          // 首条（start: 0, limit: 1），无命中返回 null
+await f.first();          // 首条，无命中返回 null
 await f.count();          // 命中总数（忽略 cols / sort / start / limit）
 ```
 
 - `params` 类型为 `FindParams`：支持 `find` / `cols` / `sort` / `start` / `limit`，忽略 `id` / `mode` / `refs` 等其余字段，可直接传入 `SearchParams`。
 - `fetch(start?, limit?)` 返回 `Promise<any[]>`；`start / limit` 可省略，缺省用 params 中的值（默认 0，即不限）；同一 Find 可重复 `fetch` 取不同分页，复用已构建的基础查询。
-- `first()` 固定 `start: 0, limit: 1`；`count()` 走 `countDocuments`。
+- `first()` 取首条，无命中返回 `null`：Mongoose 侧直接走 `Model.findOne`（套用 `cols` / `sort`，忽略 `start` / `limit`）；ES / OpenSearch 侧取引擎首条命中后回表（等价 `fetch(0, 1)`）。
+- `count()`：Mongoose 走 `countDocuments`；ES / OpenSearch 自动将 `track_total_hits` 置为 `true` 后取总数。
 - `Cradle.find` 自动并入软删除排除条件（`softDelete` 生效时）；`statis` 等聚合路径自行处理。
 
 ES / OpenSearch 的 `Chaser.find(params)` 返回 `EsFind` / `OsFind`（继承 `Find`），额外提供：
@@ -377,7 +378,7 @@ const hits = await f.query(0, 20);   // 引擎原始命中结果（省略 start 
 const list = await f.fetch(0, 20);   // 与 query 对应：命中 id 回 mongo 取完整文档并按引擎顺序重排
 ```
 
-- `query(start?, limit?)` 返回引擎原始响应体；`fetch(start?, limit?)` 与之一一对应，返回回表后的文档数组；`first()` / `count()` 同 `Find`。
+- `query(start?, limit?)` 返回引擎原始响应体；`fetch(start?, limit?)` 与之一一对应，返回回表后的文档数组；`first()` 取引擎首条命中并回表，无命中返回 `null`；`count()` 自动置 `track_total_hits: true` 后取总数。
 - ES / OpenSearch 索引里只有有效文档，查询与回表均不加软删除条件。
 - `total()` / `score()` 变化后会丢弃已构建的查询体，下次执行按新参数重建。
 
@@ -591,7 +592,7 @@ class ArticleChaser extends Chaser {
 
 - `search` / `statis` 收到顶层 `find.$text` 时，先用同一分词器把 `$search` 关键词切成词串，再作为 `$text: { $search }` 条件；未传 `$text`、或分词后为空时退回普通 `Cradle` 逻辑。
 - 默认按 `_score` 降序，并把 `_score` 并入 `cols` 投影供前端展示；调用方传了 `sort` 则以外部排序为准，`_score` 仍透出。`cols` 白名单会自动带上 `_score`。
-- 其余参数（`find` / `cols` / `start` / `limit` / `mode` / `refs`）与 `Cradle.search` 完全一致；`find` 中只有 `$text` 走分词，普通条件与排序不经过分词。
+- 其余参数（`find` / `cols` / `start` / `limit` / `mode` / `refs`）与 `Cradle.search` 完全一致；`search` 的 `find` 参数中只有 `$text` 走分词，普通条件与排序不经过分词。
 
 ```ts
 await articleCrud.search({ find: { $text: { $search: 'mongodb 分词' } }, limit: 20 }, ctx);
@@ -667,7 +668,7 @@ const userCrud3 = new Chaser(userSchema, undefined, os);
 
 ```ts
 export class Chaser extends Cradle {
-  constructor(schema: Schema, model?: Model<any>, client?: Client);
+  constructor(schema: Schema, model?: AnyModel, client?: Client);   // AnyModel 兼容 mongoose 8/9 的 Model 泛型差异
 
   getClient(): Client;                   // 未注入则取全局默认，缺失抛 CrudErrno.INTERNEL_ERROR
   getIndex (): string;                   // chaser.index || collection

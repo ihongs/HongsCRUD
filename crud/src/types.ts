@@ -1,6 +1,9 @@
 // AI 注意：我有对齐强迫症，不要删除用于对齐的空格
 
-import type { Document } from 'mongoose';
+import type { Document, Model } from 'mongoose';
+
+/** 宽泛 Model 类型：兼容 mongoose 8/9 的泛型默认值差异，具体 Model 可直接传入 */
+export type AnyModel = Model<any, any, any, any, any, any>;
 
 export type FindMode = 'only-total' | 'list-total' | 'list-more';
 export type FindSpec = Record<string, any>;

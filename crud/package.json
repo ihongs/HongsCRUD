@@ -1,6 +1,6 @@
 {
   "name": "hongs-crud",
-  "version": "0.3.3",
+  "version": "1.0.0",
   "description": "Hong's CRUD library",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -74,7 +74,7 @@
     "@opensearch-project/opensearch": "^3.0.0",
     "@elastic/elasticsearch": "^8.0.0 || ^9.0.0",
     "@node-rs/jieba": "^2.0.0",
-    "mongoose": "^7.0.0 || ^8.0.0",
+    "mongoose": "^8.0.0 || ^9.0.0",
     "redis": "^4.0.0"
   },
   "peerDependenciesMeta": {
@@ -96,7 +96,7 @@
     "@elastic/elasticsearch": "^8.0.0",
     "@types/node": "^20.0.0",
     "typescript": "^5.0.0",
-    "mongoose": "^8.0.0",
+    "mongoose": "^9.0.0",
     "redis": "^4.7.1"
   },
   "license": "MIT"

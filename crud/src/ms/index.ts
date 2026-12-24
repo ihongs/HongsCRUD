@@ -1,9 +1,9 @@
 // 文档：轻量全文检索组件（MongoDB text 索引 + 分词字段）
 // 不依赖外部搜索引擎，把分词结果落到集合内的全文字段（默认 _text），查询时用相同分词器处理顶层 $text。
 
-import type { Schema, Model } from 'mongoose';
+import type { Schema } from 'mongoose';
 import type { MsSegmenter, ChaserOpts, MsOpts } from './types';
-import type { FindSpec, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
+import type { FindSpec, SearchParams, SearchResult, StatisParams, StatisResult, Context, AnyModel } from '../types';
 import { Cradle, CrudError, CrudErrno } from '../index';
 
 export * from './types';
@@ -20,7 +20,7 @@ export class Chaser extends Cradle {
    * - 自动补搜索字段（不存在时）
    * - 自动补打分字段（不存在时）
    */
-  constructor(schema: Schema, model?: Model<any>) {
+  constructor(schema: Schema, model?: AnyModel) {
     const sopts = (schema as any).options || {};
     const copts: ChaserOpts = sopts.chaser || {};
     const segmenter = copts.segmenter  || intlSegmenter;
@@ -223,7 +223,7 @@ function collectTextable(
         collectTextable(sub, full + '.', out, fullText);
         continue;
       }
-      const cast = (path as any).caster || (path as any).$embeddedSchemaType;
+      const cast = (path as any).embeddedSchemaType || (path as any).$embeddedSchemaType || (path as any).caster;
       if (cast?.instance === 'String' && opts.textable === true) out.add(full);
       continue;
     }

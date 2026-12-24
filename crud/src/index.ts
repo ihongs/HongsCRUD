@@ -30,6 +30,7 @@ import type {
   SchemaParams,
   SchemaResult,
   SchemaNode,
+  AnyModel,
 } from './types';
 
 export * from './types';
@@ -168,9 +169,12 @@ class FindChain implements Find {
     return q.exec();
   }
 
-  /** 取第一条（start: 0, limit: 1），无命中返回 null */
+  /** 取第一条（mongoose.findOne），无命中返回 null */
   first(): Promise<any> {
-    return this.fetch(0, 1).then(list => list[0] ?? null);
+    const q = this._model.findOne(this._cond);
+    if (this._cols) q.select(this._cols as any);
+    if (this._sort) q.sort  (this._sort as any);
+    return q.exec();
   }
 
   /** 调 countDocuments 计数（忽略 cols / sort / start / limit） */
@@ -201,13 +205,13 @@ export class Cradle implements Crud {
 
   constructor(
     schema: Schema,
-    model?: Model<any>,
+    model?: AnyModel,
   ) {
     if (! schema.options.collection) {
       throw new Error(`Schema 'schema.options.collection' required.`);
     }
     this._schema = schema;
-    this._model = model || mongoose.model(schema.options.collection || '', schema);
+    this._model = (model || mongoose.model(schema.options.collection || '', schema)) as unknown as Model<any>;
   }
 
   getSchema(): Schema {
@@ -764,7 +768,7 @@ export function isPermitted(name: string, roles: string[] | Set<string>): boolea
 
 /**
  * 收集 schema 内声明 reference 的字段路径（RefPath 定义见 types.ts）
- * 普通字段取 path.options，数组字段另查元素级 caster.options；
+ * 普通字段取 path.options，数组字段另查元素级 embeddedSchemaType.options（兼容 mongoose 8 的 caster / $embeddedSchemaType）；
  * 子文档 / 子文档数组递归下钻，prefix 为嵌套时的路径前缀（数组，取值无需再拆点号）
  */
 export function getRefPaths(schema: Schema, prefix?: string[], seen?: Set<Schema>): RefPath[] {
@@ -780,8 +784,9 @@ export function getRefPaths(schema: Schema, prefix?: string[], seen?: Set<Schema
 
     const path = prefix ? [...prefix, name] : [name];
     const opts = stype.options || {};
-    // 数组元素级选项在 caster.options，优先取更精确的元素级声明
-    const copts = stype.caster ? (stype.caster.options || {}) : {};
+    // 数组元素级选项在嵌入式类型的 options，优先取更精确的元素级声明
+    const elem  = stype.embeddedSchemaType || stype.$embeddedSchemaType || stype.caster;
+    const copts = elem ? (elem.options || {}) : {};
     const ref: RefItem | undefined = copts.reference || opts.reference;
     if (ref) {
       const name = path.join('.');
@@ -1285,7 +1290,7 @@ function buildTypeNode(path: any): SchemaNode {
 
     case 'Array': {
       const node: SchemaNode = { type: 'array' };
-      const cast = path.caster || path.$embeddedSchemaType;
+      const cast = path.embeddedSchemaType || path.$embeddedSchemaType || path.caster;
       if (cast) {
         node.items = cast.schema
           ? buildObjectNode(cast.schema)

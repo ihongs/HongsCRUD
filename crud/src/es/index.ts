@@ -8,10 +8,10 @@
 // 同步见 5 节。
 // 向量检索：顶层 $vect 走 query DSL 的 knn 子句，要求 ES 9+；非向量查询生成的 DSL 保持与 ES 8 兼容。
 
-import type { Schema, Model } from 'mongoose';
+import type { Schema } from 'mongoose';
 import type { Client } from '@elastic/elasticsearch';
 import type { SyncOpts, SyncFindOpts, SyncCullOpts, SyncStat, SearchSpec, ChaserOpts, EsOpts, EsLeaf, EsCond, EsFind, EsQuery } from './types';
-import type { FindSpec, SortSpec, ColsSpec, FindParams, SearchParams, SearchResult, StatisParams, StatisResult, Context } from '../types';
+import type { FindSpec, SortSpec, ColsSpec, FindParams, SearchParams, SearchResult, StatisParams, StatisResult, Context, AnyModel } from '../types';
 import { Cradle, CrudError, CrudErrno, mixFinds, mixConds, fillSearchRefs, fillStatisRefs } from '../index';
 
 export * from './types';
@@ -116,7 +116,7 @@ export class Chaser extends Cradle {
    * 构造期只做 Schema 推导与配置校验，不触达 ES
    * client 未传时 getClient() 取全局注册的默认客户端
    */
-  constructor(schema: Schema, model?: Model<any>, client?: Client) {
+  constructor(schema: Schema, model?: AnyModel, client?: Client) {
     super(schema, model);   // 未传 model 时在此编译，softDelete 等插件注入随后完成
     this._client = client;
 
@@ -1591,7 +1591,7 @@ function walkSchema(
         continue;
       }
       // 标量数组：按元素类型推导（ES 数组与标量同 mapping）
-      const cast = (path as any).caster || (path as any).$embeddedSchemaType;
+      const cast = (path as any).embeddedSchemaType || (path as any).$embeddedSchemaType || (path as any).caster;
       const leaf = cast ? getLeaf(full, opts, cast.instance, wo.analyzer) : undefined;
       if (leaf) out.leaves.push(leaf);
       continue;
